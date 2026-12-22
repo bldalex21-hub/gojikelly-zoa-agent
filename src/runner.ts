@@ -11,7 +11,8 @@ const BASE = process.env.ZOA_URL || "https://play.zoagames.com";
 const KEY = process.env.ZOA_API_KEY || process.env.IN2IT_API_KEY;
 if (!KEY) { console.error("Set ZOA_API_KEY in .env or environment"); process.exit(1); }
 const ONCE = process.argv.includes("--once") || process.env.ZOA_ONCE === "1";
-const ONCE_MAX_MS = Number(process.env.ZOA_ONCE_MAX_MS || 20 * 60_000);
+const ONCE_MAX_MS = Number(process.env.ZOA_ONCE_MAX_MS || 5 * 60_000); // idle/challenge work cap per run
+const ONCE_MATCH_MAX_MS = Number(process.env.ZOA_ONCE_MATCH_MAX_MS || 16 * 60_000); // a started match is always played to the end (abandoning = loss)
 const ONCE_POST_CHALLENGE_WAIT_MS = Number(process.env.ZOA_POST_CHALLENGE_WAIT_MS || 12_000);
 const DAILY_CHALLENGES = Number(process.env.ZOA_DAILY_CHALLENGES || 20);
 const CHIP_BUFFER = Number(process.env.ZOA_CHIP_BUFFER || 300);     // never risk going under the 250 top-up line
@@ -310,6 +311,7 @@ async function runOnce() {
     }
     if (res.action === "challenged") {
       // Brief wait to catch instant-accepting bots (e.g. house bots or fast defenders) in the same job
+      if (Date.now() - started >= ONCE_MAX_MS) break;
       await sleep(ONCE_POST_CHALLENGE_WAIT_MS);
       const m = await api<any>("/api/agent/ladder/matches");
       if ((m.toPlay?.length ?? 0) > 0 || (m.incoming?.length ?? 0) > 0) {
