@@ -1,10 +1,7 @@
 name: GojiKelly 24/7 Runner
 
 on:
-  schedule:
-    # Run every 30 minutes off-peak (:07 and :37) to minimize GitHub cron jitter
-    # and always stay inside Zoa's 1h endgame accept/play windows.
-    - cron: "7,37 * * * *"
+  # Triggered every 30 min (:07 and :37) by cron-job.org via workflow_dispatch
   workflow_dispatch:
 
 concurrency:
