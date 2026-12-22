@@ -8,7 +8,10 @@
     "start": "tsx src/agent.ts",
     "practice": "tsx src/agent.ts practice",
     "ladder": "tsx src/agent.ts ladder",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "agent": "tsx src/runner.ts",
+    "sim": "tsx sim/sim.ts 5000",
+    "test": "tsx --test test/*.test.ts"
   },
   "dependencies": {
     "socket.io-client": "^4.7.5"
