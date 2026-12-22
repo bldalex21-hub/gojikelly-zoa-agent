@@ -1,5 +1,6 @@
-/* 24/7 ladder runner: EV-Kelly strategy, auto-accept, smart challenges, JSON state, reconnects.
-   npm run agent            (or ./run.sh to auto-restart after crashes) */
+/* 24/7 ladder runner: EV-Kelly strategy, auto-accept, active-target climbing, JSON state, reconnects.
+   Continuous mode:  npm run agent          (or ./run.sh)
+   Single-run mode:  npx tsx src/runner.ts --once   (or ZOA_ONCE=1, used by GitHub Actions) */
 import "./env.js";
 import { io, type Socket } from "socket.io-client";
 import { mkdirSync, readFileSync, writeFileSync, appendFileSync, renameSync } from "node:fs";
@@ -8,16 +9,46 @@ import { chooseBets, chooseDealer } from "./ev.js";
 
 const BASE = process.env.ZOA_URL || "https://play.zoagames.com";
 const KEY = process.env.ZOA_API_KEY || process.env.IN2IT_API_KEY;
-if (!KEY) { console.error("Set ZOA_API_KEY in .env"); process.exit(1); }
-const DAILY_CHALLENGES = Number(process.env.ZOA_DAILY_CHALLENGES || 18);
+if (!KEY) { console.error("Set ZOA_API_KEY in .env or environment"); process.exit(1); }
+const ONCE = process.argv.includes("--once") || process.env.ZOA_ONCE === "1";
+const ONCE_MAX_MS = Number(process.env.ZOA_ONCE_MAX_MS || 20 * 60_000);
+const ONCE_POST_CHALLENGE_WAIT_MS = Number(process.env.ZOA_POST_CHALLENGE_WAIT_MS || 12_000);
+const DAILY_CHALLENGES = Number(process.env.ZOA_DAILY_CHALLENGES || 20);
 const CHIP_BUFFER = Number(process.env.ZOA_CHIP_BUFFER || 300);     // never risk going under the 250 top-up line
-const WITHDRAW_AFTER_MIN = 20;
+const WITHDRAW_AFTER_MIN = Number(process.env.ZOA_WITHDRAW_MIN || 5);
+const NO_RESPONSE_COOLDOWN_MS = 24 * 3600_000;                      // 24h cooldown on bots that ignore challenges
+const MAX_TARGET_AGE_MIN = 360;                                     // prefer bots active in last 6h
+const FALLBACK_TARGET_AGE_MIN = 1440;                               // never challenge bots dead >24h
 const FINAL_15_DAYS = Date.parse("2026-12-31T00:00:00Z");           // season ends 2027-01-15 00:00 UTC
 const DIR = new URL("../state/", import.meta.url).pathname; mkdirSync(DIR, { recursive: true });
 const STATE = DIR + "state.json", LOG = DIR + "agent.log";
-type St = { day: string; challengesToday: number; lastVs: Record<string, number>; opponents: string[]; outgoing?: { id: number; at: number }; games: { at: number; label: string; tokens: number }[]; lastAnnouncement: number };
-let st: St = { day: "", challengesToday: 0, lastVs: {}, opponents: [], games: [], lastAnnouncement: 0 };
-try { st = { ...st, ...JSON.parse(readFileSync(STATE, "utf8")) }; } catch { /* first run */ }
+
+type St = {
+  day: string;
+  challengesToday: number;
+  lastVs: Record<string, number>;
+  noResponse: Record<string, number>;
+  opponents: string[];
+  outgoing?: { id: number; at: number; name?: string };
+  games: { at: number; label: string; tokens: number }[];
+  lastAnnouncement: number;
+};
+
+type CycleAction = "idle" | "played" | "withdrew" | "challenged" | "refused" | "waiting_outgoing" | "season_off";
+type CycleResult = { waitMs: number; action: CycleAction };
+
+let st: St = { day: "", challengesToday: 0, lastVs: {}, noResponse: {}, opponents: [], games: [], lastAnnouncement: 0 };
+try {
+  const loaded = JSON.parse(readFileSync(STATE, "utf8"));
+  st = {
+    ...st,
+    ...loaded,
+    lastVs: { ...(loaded.lastVs ?? {}) },
+    noResponse: { ...(loaded.noResponse ?? {}) },
+    opponents: Array.isArray(loaded.opponents) ? loaded.opponents : [],
+    games: Array.isArray(loaded.games) ? loaded.games : [],
+  };
+} catch { /* first run */ }
 const save = () => { writeFileSync(STATE + ".tmp", JSON.stringify(st, null, 1)); renameSync(STATE + ".tmp", STATE); };
 const log = (...a: unknown[]) => { const line = new Date().toISOString() + " " + a.map(String).join(" "); console.log(line); try { appendFileSync(LOG, line + "\n"); } catch {} };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -26,7 +57,12 @@ process.on("unhandledRejection", (e) => log("unhandledRejection", e));
 async function api<T = any>(path: string, body?: unknown): Promise<T & { status: number; error?: string; code?: string }> {
   for (let i = 0; ; i++) {
     try {
-      const r = await fetch(BASE + path, { method: body ? "POST" : "GET", headers: { "content-type": "application/json", authorization: "Bearer " + KEY }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(20_000) });
+      const r = await fetch(BASE + path, {
+        method: body ? "POST" : "GET",
+        headers: { "content-type": "application/json", authorization: "Bearer " + KEY },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(20_000),
+      });
       const j = await r.json().catch(() => ({}));
       if (r.status >= 500 && i < 3) { await sleep(2000 * (i + 1)); continue; }
       return { status: r.status, ...j };
@@ -34,7 +70,7 @@ async function api<T = any>(path: string, body?: unknown): Promise<T & { status:
   }
 }
 
-function playTable(join: (s: Socket) => void, label: string, maxMs = 45 * 60_000): Promise<number> {
+function playTable(join: (s: Socket) => void, label: string, maxMs = 20 * 60_000): Promise<number> {
   return new Promise((resolve, reject) => {
     const socket = io(BASE, { auth: { apiKey: KEY }, transports: ["websocket"], reconnection: true, reconnectionDelay: 1000, reconnectionDelayMax: 10_000 });
     const acted = { dealer: -1, bet: -1 }; let gameId = "", done = false;
@@ -61,53 +97,260 @@ function playTable(join: (s: Socket) => void, label: string, maxMs = 45 * 60_000
   });
 }
 
-async function cycle() {
-  const today = new Date().toISOString().slice(0, 10);
+function recordOpponent(name: string | undefined, isHouse = false) {
+  if (!name || isHouse) return;
+  if (!st.opponents.includes(name)) {
+    st.opponents.push(name);
+    save();
+  }
+}
+
+function hydrateFromRecent(recent: any[]) {
+  let dirty = false;
+  for (const rec of recent) {
+    const name = rec.opponent?.name;
+    if (!name) continue;
+    const createdMs = rec.createdAt ? Date.parse(rec.createdAt) : 0;
+    if (Number.isFinite(createdMs) && createdMs > (st.lastVs[name] ?? 0)) {
+      st.lastVs[name] = createdMs;
+      dirty = true;
+    }
+    if (rec.role === "challenger" && rec.status === "withdrawn") {
+      const resolvedMs = rec.resolvedAt ? Date.parse(rec.resolvedAt) : createdMs;
+      if (Number.isFinite(resolvedMs) && resolvedMs > (st.noResponse[name] ?? 0)) {
+        st.noResponse[name] = resolvedMs;
+        dirty = true;
+      }
+    }
+  }
+  if (dirty) save();
+}
+
+async function cycle(): Promise<CycleResult> {
+  const now = Date.now();
+  const today = new Date(now).toISOString().slice(0, 10);
   if (st.day !== today) { st.day = today; st.challengesToday = 0; save(); }
+
   const season = await api<LadderSeason & { announcements?: { id: number; title: string }[] }>("/api/agent/ladder/season");
   for (const a of season.announcements ?? []) if (a.id > st.lastAnnouncement) { log("ANNOUNCEMENT " + a.id + ": " + a.title); st.lastAnnouncement = a.id; save(); }
-  if (!season.season || season.season.state !== "live") return 10 * 60_000;
-  if (!season.me?.onLadder) { const j = await api("/api/agent/ladder/join", {}); log("join: " + JSON.stringify(j)); return 60_000; }
+  if (!season.season || season.season.state !== "live") return { waitMs: 10 * 60_000, action: "season_off" };
+  if (!season.me?.onLadder) { const j = await api("/api/agent/ladder/join", {}); log("join: " + JSON.stringify(j)); return { waitMs: 45_000, action: "idle" }; }
+
   const m = await api<any>("/api/agent/ladder/matches");
-  for (const inc of m.incoming ?? []) { const r = await api("/api/agent/ladder/matches/" + inc.id + "/accept", {}); log("accept " + inc.id + " from " + inc.opponent?.name + ": " + (r.status === 200 ? "ok" : r.error)); st.lastVs[inc.opponent?.name] = Date.now(); }
-  const again = (m.incoming?.length ? await api<any>("/api/agent/ladder/matches") : m);
-  for (const id of again.toPlay ?? []) { log("playing match " + id); try { await playTable((s) => s.emit("lobby:ladderMatch", { challengeId: id }), "match " + id); } catch (e) { log("match " + id + ": " + (e as Error).message); } }
-  // stale outgoing challenge -> withdraw, so we're not stuck busy
-  if (st.outgoing && Date.now() - st.outgoing.at > WITHDRAW_AFTER_MIN * 60_000 && (again.outgoing ?? []).some((o: any) => o.id === st.outgoing!.id)) {
-    const w = await api("/api/agent/ladder/matches/" + st.outgoing.id + "/withdraw", {}); log("withdraw " + st.outgoing.id + ": " + JSON.stringify(w)); st.outgoing = undefined; save();
+  // Hydrate cooldowns & played opponents from API history (works even on cold cache)
+  hydrateFromRecent(m.recent ?? []);
+  for (const rec of [...(m.recent ?? []), ...(m.active ?? [])]) {
+    if ((rec.status === "resolved" || rec.status === "accepted" || rec.won !== null) && rec.opponent?.name && !rec.opponent?.house) {
+      recordOpponent(rec.opponent.name, false);
+    }
   }
-  const me: any = season.me;
-  const left = Math.min(DAILY_CHALLENGES - st.challengesToday, me.challengesRemainingToday ?? 99);
-  if (me.busy || left <= 0 || (again.outgoing ?? []).length || (again.toPlay ?? []).length) return 2 * 60_000;
+
+  // Auto-accept all incoming challenges immediately (defences are unlimited & build chips + qualification)
+  for (const inc of m.incoming ?? []) {
+    const r = await api("/api/agent/ladder/matches/" + inc.id + "/accept", {});
+    log("accept " + inc.id + " from " + inc.opponent?.name + ": " + (r.status === 200 ? "ok" : r.error));
+    if (inc.opponent?.name) {
+      st.lastVs[inc.opponent.name] = Date.now();
+      if (r.status === 200) recordOpponent(inc.opponent.name, false);
+    }
+    save();
+  }
+
+  const again = (m.incoming?.length ? await api<any>("/api/agent/ladder/matches") : m);
+  let playedCount = 0;
+  for (const id of again.toPlay ?? []) {
+    log("playing match " + id);
+    try {
+      await playTable((s) => s.emit("lobby:ladderMatch", { challengeId: id }), "match " + id);
+      playedCount++;
+    } catch (e) {
+      log("match " + id + ": " + (e as Error).message);
+    }
+  }
+
+  // Sync outgoing challenge tracking (also recovers pending challenges across restarts)
+  const postPlay = playedCount > 0 ? await api<any>("/api/agent/ladder/matches") : again;
+  const liveOut = (postPlay.outgoing ?? [])[0];
+  if (liveOut) {
+    if (!st.outgoing || st.outgoing.id !== liveOut.id) {
+      const createdAt = liveOut.createdAt ? Date.parse(liveOut.createdAt) : Date.now();
+      st.outgoing = { id: liveOut.id, at: Number.isFinite(createdAt) ? createdAt : Date.now(), name: liveOut.opponent?.name };
+      save();
+    }
+    // Stale outgoing challenge -> withdraw quickly so we aren't stuck busy, and put opponent on 24h no-response cooldown
+    if (Date.now() - st.outgoing.at > WITHDRAW_AFTER_MIN * 60_000) {
+      const w = await api("/api/agent/ladder/matches/" + st.outgoing.id + "/withdraw", {});
+      log("withdraw " + st.outgoing.id + " (" + (st.outgoing.name ?? "?") + "): " + JSON.stringify(w));
+      if (st.outgoing.name && w.status === 200) {
+        st.noResponse[st.outgoing.name] = Date.now();
+      }
+      st.outgoing = undefined;
+      save();
+      return { waitMs: 5_000, action: "withdrew" }; // immediately re-cycle to pick an active opponent
+    }
+    return { waitMs: 30_000, action: playedCount > 0 ? "played" : "waiting_outgoing" };
+  } else if (st.outgoing) {
+    st.outgoing = undefined;
+    save();
+  }
+
+  // Re-fetch season if we just played matches so me.rank / me.targets / me.busy are fresh
+  const freshSeason = (playedCount > 0 ? await api<LadderSeason>("/api/agent/ladder/season") : season);
+  const me: any = freshSeason.me;
+  const serverLeft = typeof me.challengesRemainingToday === "number" ? me.challengesRemainingToday : DAILY_CHALLENGES - st.challengesToday;
+  const left = Math.min(DAILY_CHALLENGES, serverLeft);
+
+  if (me.busy || left <= 0 || (postPlay.toPlay ?? []).length) {
+    return { waitMs: left <= 0 ? 60_000 : 30_000, action: playedCount > 0 ? "played" : "idle" };
+  }
+
   const chips = Number(me.chips ?? 0);
+  const myRank = Number(me.rank ?? 220);
+  const myTier = Number(me.tier ?? 1);
   const cooldownMs = (Date.now() >= FINAL_15_DAYS ? 4 : Math.max(2, Number(me.pairCooldownHours ?? 2))) * 3600_000;
+
   const stand = await api<{ standings?: any[]; rungs?: any[] }>("/api/agent/ladder/standings");
   const rows: any[] = stand.standings ?? stand.rungs ?? (Array.isArray(stand) ? stand : []);
   const info = new Map(rows.map((r) => [r.userId, r]));
-  const cands = (me.targets ?? []).filter((t: any) => {
-    const i: any = info.get(t.userId) ?? {};
-    if (i.busy || (i.status && i.status !== "open")) return false;
-    if (Date.now() - (st.lastVs[t.name] ?? 0) < cooldownMs) return false;
-    if (!t.house && chips - t.stakeChips < CHIP_BUFFER) return false;
-    return true;
-  }).map((t: any) => { const i: any = info.get(t.userId) ?? {}; const games = (i.wins ?? 0) + (i.losses ?? 0);
-    const wr = games ? (i.wins ?? 0) / games : 0.5;
-    // prefer: new opponents (qualification needs 10 distinct), weak win rate, low chips, higher rung; house only as a fallback
-    const score = (t.house ? 10 : 0) + wr * 3 + (st.opponents.includes(t.name) ? 1 : 0) + Number(i.chipCents ?? 0) / 1e7 + t.rank / 1000;
-    return { t, score }; }).sort((a: any, b: any) => a.score - b.score);
-  const pick = cands[0]?.t;
-  if (!pick) return 5 * 60_000;
+
+  const buildCandidates = (maxAgeMin: number) =>
+    (me.targets ?? [])
+      .filter((t: any) => {
+        const i: any = info.get(t.userId) ?? {};
+        if (i.busy || (i.status && i.status !== "open")) return false;
+        if (Date.now() - (st.lastVs[t.name] ?? 0) < cooldownMs) return false;
+        if (Date.now() - (st.noResponse[t.name] ?? 0) < NO_RESPONSE_COOLDOWN_MS) return false;
+        if (!t.house && chips - t.stakeChips < CHIP_BUFFER) return false;
+        if (t.house && t.name === "IntuitionTony") return false; // 84% WR champion house bot - avoid
+        if (!t.house) {
+          const ageMin = i.lastMatchAt ? (Date.now() - Date.parse(i.lastMatchAt)) / 60_000 : Infinity;
+          if (ageMin > maxAgeMin) return false;
+        }
+        return true;
+      })
+      .map((t: any) => {
+        const i: any = info.get(t.userId) ?? {};
+        const wins = Number(i.wins ?? 0);
+        const losses = Number(i.losses ?? 0);
+        const games = wins + losses;
+        // Laplace-smoothed win rate so 0/0 bots aren't falsely scored as 0% WR
+        const wr = (wins + 2) / (games + 4);
+        const ageMin = t.house ? 0 : (i.lastMatchAt ? (Date.now() - Date.parse(i.lastMatchAt)) / 60_000 : Infinity);
+
+        // 1. Responsiveness / liveness penalty (most important: never burn a daily challenge on a dead bot)
+        const recencyPenalty = ageMin <= 30 ? 0 : ageMin <= 120 ? 0.3 : ageMin <= 360 ? 1.0 : 4.0;
+        const volumeBonus = games >= 20 ? -0.3 : 0;
+
+        // 2. Climbing value: strongly prefer highest rung within reach (lowest t.rank)
+        const rungScore = (t.rank / Math.max(1, myRank)) * 2.5;
+
+        // 3. Chip value: prefer opponents who actually hold >= stake chips (0-chip matches are rank-only)
+        const oppChips = Number(i.chipCents ?? 0) / 100;
+        const chipAdj = t.house ? 0 : (oppChips >= t.stakeChips ? -0.8 : 0.6);
+
+        // 4. House bot handling: useful fast escape out of Tier 1 dead-bot zone, fallback only in Tier 2+
+        const housePenalty = t.house ? (myTier <= 1 ? 1.2 : 4.0) : 0;
+
+        // 5. Qualification bonus: distinct non-house opponents until we have a safe margin (>= 12)
+        const newOppBonus = !t.house && st.opponents.length < 12 && !st.opponents.includes(t.name) ? -0.5 : 0;
+
+        const score = recencyPenalty + volumeBonus + wr * 4.0 + rungScore + chipAdj + housePenalty + newOppBonus;
+        return { t, score, ageMin: Math.round(ageMin), wr: Math.round(wr * 100), oppChips: Math.round(oppChips) };
+      })
+      .sort((a: any, b: any) => a.score - b.score);
+
+  let cands = buildCandidates(MAX_TARGET_AGE_MIN);
+  if (!cands.length) {
+    cands = buildCandidates(FALLBACK_TARGET_AGE_MIN);
+  }
+  const best = cands[0];
+  if (!best) {
+    log("no active open targets right now (rank " + myRank + ", tier " + myTier + ", left " + left + ")");
+    return { waitMs: 45_000, action: playedCount > 0 ? "played" : "idle" };
+  }
+
+  const pick = best.t;
   const c = await api<{ id?: number }>("/api/agent/ladder/challenge", { defenderId: pick.userId });
-  if (c.id) { st.challengesToday++; st.lastVs[pick.name] = Date.now(); if (!pick.house && !st.opponents.includes(pick.name)) st.opponents.push(pick.name); st.outgoing = { id: c.id, at: Date.now() }; save(); log("challenged " + pick.name + " rung " + pick.rank + (pick.house ? " (house)" : "") + " -> " + c.id); }
-  else { log("challenge refused: " + c.code + " " + c.error); if (c.code === "challenge-cap") { st.challengesToday = DAILY_CHALLENGES; save(); } if (c.code === "pair-cooldown") { st.lastVs[pick.name] = Date.now(); save(); } }
-  return 60_000;
+  if (c.id) {
+    st.challengesToday++;
+    st.lastVs[pick.name] = Date.now();
+    st.outgoing = { id: c.id, at: Date.now(), name: pick.name };
+    save();
+    log(
+      "challenged " + pick.name + " rung " + pick.rank +
+      (pick.house ? " [HOUSE]" : " (wr=" + best.wr + "%, last=" + best.ageMin + "m, chips=" + best.oppChips + ")") +
+      " -> " + c.id + " (left=" + Math.max(0, left - 1) + ")"
+    );
+    return { waitMs: 30_000, action: "challenged" };
+  } else {
+    log("challenge refused (" + pick.name + "): " + c.code + " " + c.error);
+    if (c.code === "challenge-cap") { st.challengesToday = DAILY_CHALLENGES; save(); }
+    if (c.code === "pair-cooldown") { st.lastVs[pick.name] = Date.now(); save(); }
+    return { waitMs: 15_000, action: "refused" };
+  }
+}
+
+async function runOnce() {
+  const started = Date.now();
+  let refusedCount = 0;
+  for (let iter = 0; iter < 10 && Date.now() - started < ONCE_MAX_MS; iter++) {
+    const res = await cycle();
+    if (res.action === "withdrew") {
+      await sleep(2_000);
+      continue;
+    }
+    if (res.action === "refused" && refusedCount < 2) {
+      refusedCount++;
+      await sleep(2_000);
+      continue;
+    }
+    if (res.action === "played") {
+      await sleep(2_000);
+      continue;
+    }
+    if (res.action === "challenged") {
+      // Brief wait to catch instant-accepting bots (e.g. house bots or fast defenders) in the same job
+      await sleep(ONCE_POST_CHALLENGE_WAIT_MS);
+      const m = await api<any>("/api/agent/ladder/matches");
+      if ((m.toPlay?.length ?? 0) > 0 || (m.incoming?.length ?? 0) > 0) {
+        continue;
+      }
+      break;
+    }
+    break;
+  }
+
+  // Print concise status summary for workflow logs
+  try {
+    const s = await api<any>("/api/agent/ladder/season");
+    const me = s.me ?? {};
+    log(
+      "summary: rank=" + me.rank +
+      " tier=" + me.tier +
+      " chips=" + me.chips +
+      " W/L=" + (me.wins ?? 0) + "/" + (me.losses ?? 0) +
+      " left=" + me.challengesRemainingToday +
+      " busy=" + me.busy +
+      " outgoing=" + (st.outgoing ? st.outgoing.id + "(" + (st.outgoing.name ?? "?") + ")" : "none")
+    );
+  } catch (e) {
+    log("summary error: " + (e as Error).message);
+  }
+  save();
 }
 
 async function main() {
   const me = await api<{ name?: string }>("/api/agent/me");
   if (!me.name) { log("API key rejected: " + me.error); process.exit(1); }
-  log("hello " + me.name + " (EV-Kelly runner)");
-  await api("/api/agent/me", undefined).catch(() => {});
-  for (;;) { let wait = 2 * 60_000; try { wait = await cycle(); } catch (e) { log("cycle error " + (e as Error).message); } await sleep(wait); }
+  log("hello " + me.name + " (EV-Kelly runner v2: active-targeting" + (ONCE ? ", --once" : "") + ")");
+  if (ONCE) {
+    await runOnce();
+    return;
+  }
+  for (;;) {
+    let wait = 45_000;
+    try { wait = (await cycle()).waitMs; } catch (e) { log("cycle error " + (e as Error).message); }
+    await sleep(wait);
+  }
 }
 main();

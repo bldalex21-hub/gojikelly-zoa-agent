@@ -1,0 +1,56 @@
+name: GojiKelly 24/7 Runner
+
+on:
+  schedule:
+    # Run every 30 minutes off-peak (:07 and :37) to minimize GitHub cron jitter
+    # and always stay inside Zoa's 1h endgame accept/play windows.
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: gojikelly-zoa-runner
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Restore runner state
+        uses: actions/cache/restore@v4
+        with:
+          path: state/state.json
+          key: zoa-state-${{ github.run_id }}
+          restore-keys: |
+            zoa-state-
+
+      - name: Run GojiKelly cycle
+        env:
+          ZOA_API_KEY: ${{ secrets.ZOA_API_KEY }}
+          ZOA_ONCE: "1"
+        run: npx tsx src/runner.ts --once
+
+      - name: Ensure state file exists
+        if: always()
+        run: |
+          mkdir -p state
+          test -f state/state.json || echo '{}' > state/state.json
+
+      - name: Save runner state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state/state.json
+          key: zoa-state-${{ github.run_id }}
