@@ -4,6 +4,10 @@ on:
   # Triggered every 30 min (:07 and :37) by cron-job.org via workflow_dispatch
   workflow_dispatch:
 
+permissions:
+  contents: read
+  actions: write   # lets the ladder tick dispatch zoa-cup.yml before a cup
+
 concurrency:
   group: gojikelly-zoa-runner
   cancel-in-progress: false
@@ -37,6 +41,9 @@ jobs:
         env:
           ZOA_API_KEY: ${{ secrets.ZOA_API_KEY }}
           ZOA_ONCE: "1"
+          GITHUB_TOKEN: ${{ github.token }}
+          ZOA_CUP_SIGNUP: ${{ vars.ZOA_CUP_SIGNUP || '0' }}
+          ZOA_CUP_SKIP_IDS: ${{ vars.ZOA_CUP_SKIP_IDS || '43' }}
         run: npx tsx src/runner.ts --once
 
       - name: Ensure state file exists

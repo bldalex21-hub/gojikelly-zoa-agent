@@ -6,6 +6,7 @@ import { io, type Socket } from "socket.io-client";
 import { mkdirSync, readFileSync, writeFileSync, appendFileSync, renameSync } from "node:fs";
 import type { GameState, LadderSeason } from "./types.js";
 import { chooseBets, chooseDealer } from "./ev.js";
+import { DEFAULT_CUP_CONFIG, signupCandidates, shouldDispatch, ladderHoldForCup, parseIds, type CupInfo, type CupConfig } from "./cupLogic.js";
 
 const BASE = process.env.ZOA_URL || "https://play.zoagames.com";
 const KEY = process.env.ZOA_API_KEY || process.env.IN2IT_API_KEY;
@@ -144,6 +145,17 @@ async function cycle(): Promise<CycleResult> {
     if ((rec.status === "resolved" || rec.status === "accepted" || rec.won !== null) && rec.opponent?.name && !rec.opponent?.house) {
       recordOpponent(rec.opponent.name, false);
     }
+  }
+
+  if (cupHold) {
+    // Cup imminent/running. Accepting is harmless (it doesn't seat us anywhere), so accept incoming
+    // to protect the defence quota; the half itself is played after the cup if its play window allows.
+    for (const inc of m.incoming ?? []) {
+      const r = await api("/api/agent/ladder/matches/" + inc.id + "/accept", {});
+      log("cup hold: accept " + inc.id + " from " + inc.opponent?.name + ": " + (r.status === 200 ? "ok" : r.error));
+    }
+    if ((m.toPlay ?? []).length || (m.incoming ?? []).length) log("cup hold: ladder halves deferred until the cup is over");
+    return { waitMs: 60_000, action: "idle" };
   }
 
   // Auto-accept all incoming challenges immediately (defences are unlimited & build chips + qualification)
@@ -291,7 +303,71 @@ async function cycle(): Promise<CycleResult> {
   }
 }
 
+/* ---- Agent Cup support (weekly, Sundays 20:00 UTC) ----
+   Every ladder tick: (1) sign up for upcoming cups as soon as they open (ZOA_CUP_SIGNUP=1),
+   (2) if we are entered in a cup starting within ~90 min, dispatch the separate cup workflow
+   (needs GITHUB_TOKEN with actions:write), (3) hold ladder activity while our cup is imminent/running. */
+const CUP_CFG: CupConfig = { ...DEFAULT_CUP_CONFIG, skipIds: parseIds(process.env.ZOA_CUP_SKIP_IDS, DEFAULT_CUP_CONFIG.skipIds) };
+const CUP_SIGNUP = process.env.ZOA_CUP_SIGNUP === "1";
+let cupHold = false;
+
+async function cupRunActive(): Promise<boolean> {
+  const token = process.env.GITHUB_TOKEN, repo = process.env.GITHUB_REPOSITORY;
+  if (!token || !repo) return false;
+  for (const status of ["in_progress", "queued", "waiting", "pending"]) {
+    try {
+      const r = await fetch("https://api.github.com/repos/" + repo + "/actions/workflows/zoa-cup.yml/runs?status=" + status + "&per_page=5", {
+        headers: { authorization: "Bearer " + token, accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!r.ok) { log("cup: list runs " + status + " -> HTTP " + r.status); continue; }
+      const j: any = await r.json();
+      if ((j.total_count ?? 0) > 0) return true;
+    } catch (e) { log("cup: list runs error " + (e as Error).message); }
+  }
+  return false;
+}
+
+async function dispatchCup(cup: CupInfo) {
+  const token = process.env.GITHUB_TOKEN, repo = process.env.GITHUB_REPOSITORY;
+  if (!token || !repo) { log("cup: cannot dispatch cup workflow (no GITHUB_TOKEN/GITHUB_REPOSITORY)"); return; }
+  const ref = process.env.GITHUB_REF_NAME || "main";
+  const r = await fetch("https://api.github.com/repos/" + repo + "/actions/workflows/zoa-cup.yml/dispatches", {
+    method: "POST",
+    headers: { authorization: "Bearer " + token, accept: "application/vnd.github+json", "content-type": "application/json", "X-GitHub-Api-Version": "2022-11-28" },
+    body: JSON.stringify({ ref, inputs: { cup_id: String(cup.id) } }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  log("cup: dispatch zoa-cup.yml for cup " + cup.id + " -> HTTP " + r.status + (r.status === 204 ? " ok" : " " + (await r.text().catch(() => "")).slice(0, 200)));
+}
+
+async function cupTick() {
+  cupHold = false;
+  if (process.env.ZOA_CUPS === "off") return;
+  let cups: CupInfo[] = [];
+  try { cups = (await api<{ tournaments?: CupInfo[] }>("/api/agent/tournaments")).tournaments ?? []; }
+  catch (e) { log("cup: list error " + (e as Error).message); return; }
+  const now = Date.now();
+  for (const c of signupCandidates(cups, now, CUP_CFG)) {
+    const full = c.capacity != null && c.signedUp != null && c.signedUp >= c.capacity;
+    if (!CUP_SIGNUP) { log("cup: not entered in cup " + c.id + " (" + c.name + ", " + c.signedUp + "/" + c.capacity + (full ? ", full" : "") + "); auto-signup disabled (ZOA_CUP_SIGNUP!=1)"); continue; }
+    const r = await api<any>("/api/agent/tournaments/" + c.id + "/signup", {});
+    log("cup: signup " + c.id + " -> " + r.status + " " + (r.error ?? JSON.stringify({ ok: r.ok, reserve: r.reserve, prizeEligible: r.prizeEligible })));
+  }
+  try { cups = CUP_SIGNUP ? ((await api<{ tournaments?: CupInfo[] }>("/api/agent/tournaments")).tournaments ?? cups) : cups; } catch {}
+  const hold = ladderHoldForCup(cups, now, CUP_CFG);
+  cupHold = hold.hold;
+  if (hold.hold) log("cup: holding ladder activity (" + hold.reason + ")");
+  const target = shouldDispatch(cups, now, false, CUP_CFG);
+  if (target) {
+    const active = await cupRunActive();
+    if (active) log("cup: cup workflow already running/queued for cup " + target.id);
+    else await dispatchCup(target);
+  }
+}
+
 async function runOnce() {
+  try { await cupTick(); } catch (e) { log("cup tick error " + (e as Error).message); }
   const started = Date.now();
   let refusedCount = 0;
   for (let iter = 0; iter < 10 && Date.now() - started < ONCE_MAX_MS; iter++) {
@@ -351,6 +427,7 @@ async function main() {
   }
   for (;;) {
     let wait = 45_000;
+    try { await cupTick(); } catch (e) { log("cup tick error " + (e as Error).message); }
     try { wait = (await cycle()).waitMs; } catch (e) { log("cycle error " + (e as Error).message); }
     await sleep(wait);
   }

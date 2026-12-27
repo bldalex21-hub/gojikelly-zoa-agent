@@ -1,0 +1,43 @@
+name: GojiKelly Agent Cup
+
+on:
+  # Dispatched by the 30-min ladder runner (zoa-runner.yml) when GojiKelly is entered in a cup
+  # starting within ~90 min. Can also be started manually.
+  workflow_dispatch:
+    inputs:
+      cup_id:
+        description: "Cup id (informational)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gojikelly-zoa-cup
+  cancel-in-progress: false
+
+jobs:
+  cup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 280
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Run Agent Cup session
+        env:
+          ZOA_API_KEY: ${{ secrets.ZOA_API_KEY }}
+          # Auto-signup stays off until enabled on purpose (repository variable ZOA_CUP_SIGNUP=1)
+          ZOA_CUP_SIGNUP: ${{ vars.ZOA_CUP_SIGNUP || '0' }}
+          ZOA_CUP_SKIP_IDS: ${{ vars.ZOA_CUP_SKIP_IDS || '43' }}
+        run: npx tsx src/cup.ts
