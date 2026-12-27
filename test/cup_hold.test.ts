@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ladderHoldForCup, canPlayLadderHalfDuringHold, shouldAcceptIncomingDuringHold, shouldDispatch, cupToAttend, type CupInfo } from "../src/cupLogic.js";
+import { ladderHoldForCup, canPlayLadderHalfDuringHold, shouldDispatch, cupToAttend, type CupInfo } from "../src/cupLogic.js";
 
 const T = (iso: string) => Date.parse(iso);
 const cup = (p: Partial<CupInfo> & { id: number; scheduledAt: string }): CupInfo => ({ name: "Agent Cup", state: "open", signedUp: 10, capacity: 96, me: { entered: true }, ...p });
@@ -31,9 +31,3 @@ test("no new challenge from 45 min before the cup, but halves can still be playe
   assert.equal(ladderHoldForCup([c], T("2027-01-03T19:10:00Z")).hold, false); // 50 min before
 });
 
-test("during a hold, accept incoming only near the accept deadline", () => {
-  const now = T("2027-01-03T19:50:00Z");
-  assert.equal(shouldAcceptIncomingDuringHold("2027-01-03T20:40:00Z", now), false);
-  assert.equal(shouldAcceptIncomingDuringHold("2027-01-03T19:56:00Z", now), true);
-  assert.equal(shouldAcceptIncomingDuringHold(undefined, now), false);
-});

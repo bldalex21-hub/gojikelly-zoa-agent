@@ -108,16 +108,6 @@ export function canPlayLadderHalfDuringHold(hold: LadderHold, now: number): bool
   return hold.startMs - now >= (LADDER_HALF_BUDGET_MIN + CUP_FREE_MARGIN_MIN) * MIN;
 }
 
-/** During a hold, accept a pending incoming challenge only when its accept deadline is close
-    (accepting starts the play clock, which is 1h in the final 15 days). Otherwise leave it pending
-    and accept it once the hold is released, as long as the accept window allows. */
-export function shouldAcceptIncomingDuringHold(expiresAt: string | undefined, now: number, slackMin = 8): boolean {
-  if (!expiresAt) return false;
-  const t = Date.parse(expiresAt);
-  if (!Number.isFinite(t)) return false;
-  return t - now <= slackMin * MIN;
-}
-
 /** Parse "43, 45" style env lists. */
 export function parseIds(s: string | undefined, fallback: number[]): number[] {
   if (s == null || s.trim() === "") return fallback;

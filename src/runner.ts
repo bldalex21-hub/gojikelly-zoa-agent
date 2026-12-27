@@ -6,7 +6,8 @@ import { io, type Socket } from "socket.io-client";
 import { mkdirSync, readFileSync, writeFileSync, appendFileSync, renameSync } from "node:fs";
 import type { GameState, LadderSeason } from "./types.js";
 import { chooseBets, chooseDealer } from "./ev.js";
-import { DEFAULT_CUP_CONFIG, signupCandidates, shouldDispatch, ladderHoldForCup, canPlayLadderHalfDuringHold, shouldAcceptIncomingDuringHold, isEntered, isOutOfCup, parseIds, type CupInfo, type CupConfig, type LadderHold } from "./cupLogic.js";
+import { canStartHalf, shouldAcceptIncomingDuringHold, incomingDeadline, paceAllows, HALF_RESERVE_MS } from "./ladderLogic.js";
+import { DEFAULT_CUP_CONFIG, signupCandidates, shouldDispatch, ladderHoldForCup, canPlayLadderHalfDuringHold, isEntered, isOutOfCup, parseIds, type CupInfo, type CupConfig, type LadderHold } from "./cupLogic.js";
 
 const BASE = process.env.ZOA_URL || "https://play.zoagames.com";
 const KEY = process.env.ZOA_API_KEY || process.env.IN2IT_API_KEY;
@@ -17,7 +18,7 @@ const ONCE_MATCH_MAX_MS = Number(process.env.ZOA_ONCE_MATCH_MAX_MS || 16 * 60_00
 const ONCE_POST_CHALLENGE_WAIT_MS = Number(process.env.ZOA_POST_CHALLENGE_WAIT_MS || 12_000);
 const DAILY_CHALLENGES = Number(process.env.ZOA_DAILY_CHALLENGES || 20);
 const CHIP_BUFFER = Number(process.env.ZOA_CHIP_BUFFER || 300);     // never risk going under the 250 top-up line
-const WITHDRAW_AFTER_MIN = Number(process.env.ZOA_WITHDRAW_MIN || 5);
+const WITHDRAW_AFTER_MIN = Number(process.env.ZOA_WITHDRAW_MIN || 30);   // docs: withdraw an unanswered challenge after ~30 min; an issued challenge counts against the daily cap even if withdrawn
 const NO_RESPONSE_COOLDOWN_MS = 24 * 3600_000;                      // 24h cooldown on bots that ignore challenges
 const MAX_TARGET_AGE_MIN = 360;                                     // prefer bots active in last 6h
 const FALLBACK_TARGET_AGE_MIN = 1440;                               // never challenge bots dead >24h
@@ -162,9 +163,15 @@ async function cycle(): Promise<CycleResult> {
     // Cup too close or running, and we may still be seated. Accepting starts the play clock (1h in the
     // final 15 days), so accept a pending incoming only when its accept deadline is close; otherwise
     // leave it pending and accept it as soon as the hold is released.
+    let statusIncoming: { id: number; expiresAt?: string | null }[] | undefined;
+    if ((m.incoming ?? []).length) {
+      try { statusIncoming = (await api<any>("/api/agent/ladder/status")).incoming; }
+      catch (e) { log("cup hold: status read failed " + (e as Error).message); }
+    }
     for (const inc of m.incoming ?? []) {
-      if (!shouldAcceptIncomingDuringHold(inc.expiresAt, Date.now())) {
-        log("cup hold: leaving incoming " + inc.id + " from " + inc.opponent?.name + " pending (accept by " + inc.expiresAt + ")");
+      const deadlineAt = incomingDeadline(inc.id, statusIncoming, inc.expiresAt);
+      if (!shouldAcceptIncomingDuringHold(deadlineAt, Date.now())) {
+        log("cup hold: leaving incoming " + inc.id + " from " + inc.opponent?.name + " pending (accept by " + deadlineAt + ")");
         continue;
       }
       const r = await api("/api/agent/ladder/matches/" + inc.id + "/accept", {});
@@ -193,7 +200,16 @@ async function cycle(): Promise<CycleResult> {
 
   const again = (m.incoming?.length ? await api<any>("/api/agent/ladder/matches") : m);
   let playedCount = 0;
+  let deferredHalf = false;
   for (const id of again.toPlay ?? []) {
+    // Re-check before every half: an earlier half takes ~12 min, which can run into the job end or the cup.
+    if (Date.now() - lastCupTick > 60_000) { try { await cupTick(); lastCupTick = Date.now(); } catch (e) { log("cup tick error " + (e as Error).message); } }
+    const gate = canStartHalf(Date.now(), jobDeadline, cupHold);
+    if (!gate.ok) {
+      deferredHalf = true;
+      log("deferring match " + id + " (and later halves): " + gate.why);
+      break;
+    }
     log("playing match " + id);
     try {
       await playTable((s) => s.emit("lobby:ladderMatch", { challengeId: id }), "match " + id);
@@ -241,8 +257,9 @@ async function cycle(): Promise<CycleResult> {
   const serverLeft = typeof me.challengesRemainingToday === "number" ? me.challengesRemainingToday : DAILY_CHALLENGES - st.challengesToday;
   const left = Math.min(DAILY_CHALLENGES, serverLeft);
 
+  if (deferredHalf) return { waitMs: 30_000, action: playedCount > 0 ? "played" : "idle" };
   if (me.busy || left <= 0 || (postPlay.toPlay ?? []).length) {
-    if (me.busy) log("not challenging: still busy (rank " + me.rank + ", left " + left + ", toPlay " + ((postPlay.toPlay ?? []).length) + ")");
+    if (me.busy && Date.now() - lastBusyLog > 5 * 60_000) { lastBusyLog = Date.now(); log("not challenging: still busy (rank " + me.rank + ", left " + left + ", toPlay " + ((postPlay.toPlay ?? []).length) + ")"); }
     return { waitMs: left <= 0 ? 60_000 : 30_000, action: playedCount > 0 ? "played" : "idle" };
   }
 
@@ -315,10 +332,26 @@ async function cycle(): Promise<CycleResult> {
     rejectReasons.length = 0;
     cands = scoreTargets(buildCandidates(FALLBACK_TARGET_AGE_MIN));
   }
-  const best = cands[0];
+  let best = cands[0];
   if (!best) {
-    log("no active open targets right now (rank " + myRank + ", tier " + myTier + ", left " + left + ", targets " + ((me.targets ?? []).length) + (rejectReasons.length ? "; " + rejectReasons.join(", ") : "") + ")");
+    if (Date.now() - lastNoTargetLog > 5 * 60_000) { lastNoTargetLog = Date.now(); log("no active open targets right now (rank " + myRank + ", tier " + myTier + ", left " + left + ", targets " + ((me.targets ?? []).length) + (rejectReasons.length ? "; " + rejectReasons.join(", ") : "") + ")"); }
     return { waitMs: 20_000, action: "no_targets" };
+  }
+
+  // Pace the 20 daily challenges over the UTC day. Ahead of pace, only spend one on a big climb.
+  const reach = rows.filter((r: any) => r.rank < myRank && r.tier <= myTier + 1).length;
+  const usedToday = Math.max(0, DAILY_CHALLENGES - left);
+  const pace = paceAllows({ now: Date.now(), usedToday, cap: DAILY_CHALLENGES, bestClimb: myRank - Number(best.t.rank), reach });
+  if (!pace.ok) {
+    const big = cands.find((c: any) => myRank - Number(c.t.rank) >= pace.bigClimb);
+    if (!big) {
+      if (Date.now() - lastPaceLog > 5 * 60_000) {
+        lastPaceLog = Date.now();
+        log("pacing: holding challenges (used " + usedToday + ", allowance " + pace.allowance + "); best open " + best.t.name + " rung " + best.t.rank + " climbs " + (myRank - best.t.rank) + ", big climb needs " + pace.bigClimb);
+      }
+      return { waitMs: 20_000, action: "no_targets" };
+    }
+    best = big;
   }
 
   const pick = best.t;
@@ -349,6 +382,12 @@ async function cycle(): Promise<CycleResult> {
 const CUP_CFG: CupConfig = { ...DEFAULT_CUP_CONFIG, skipIds: parseIds(process.env.ZOA_CUP_SKIP_IDS, DEFAULT_CUP_CONFIG.skipIds) };
 const CUP_SIGNUP = process.env.ZOA_CUP_SIGNUP === "1";
 let cupHold: LadderHold = { hold: false, reason: "", phase: "none" };
+/** Once-mode: epoch ms by which this job must be finished (null = no job limit). */
+let jobDeadline: number | null = null;
+let lastCupTick = 0;
+let lastPaceLog = 0;
+let lastBusyLog = 0;
+let lastNoTargetLog = 0;
 
 async function cupRunActive(): Promise<boolean> {
   const token = process.env.GITHUB_TOKEN, repo = process.env.GITHUB_REPOSITORY;
@@ -434,54 +473,29 @@ async function cupTick() {
 }
 
 async function runOnce() {
-  try { await cupTick(); } catch (e) { log("cup tick error " + (e as Error).message); }
   const started = Date.now();
-  // Stay in the job while there is useful work: an outgoing challenge waiting to be accepted,
-  // or targets that are temporarily busy. Leave enough time to play a half (~12 min) before the
-  // 20-min job timeout. Idle cap stays ONCE_MAX_MS when nothing is pending.
-  const JOB_BUDGET_MS = Number(process.env.ZOA_ONCE_JOB_MS || 18 * 60_000);
-  const MATCH_RESERVE_MS = 14 * 60_000;
-  const deadline = started + JOB_BUDGET_MS;
-  let refusedCount = 0;
-  let targetRetries = 0;
-  for (let iter = 0; iter < 40 && Date.now() < deadline; iter++) {
-    const res = await cycle();
-    const leftBudget = deadline - Date.now();
-    if (res.action === "withdrew") {
-      await sleep(2_000);
-      continue;
+  // Stay alive for most of the 30-min trigger interval, watching for open targets every ~20 s.
+  // jobDeadline is when no new half may be started unless it fits (HALF_RESERVE_MS); the loop itself
+  // ends at watchUntil, after which only a half already in progress finishes.
+  const JOB_BUDGET_MS = Number(process.env.ZOA_ONCE_JOB_MS || 27 * 60_000);
+  const POLL_MS = Number(process.env.ZOA_WATCH_POLL_MS || 20_000);
+  jobDeadline = started + JOB_BUDGET_MS;
+  const watchUntil = jobDeadline - 30_000;
+  lastCupTick = 0;
+  let cycles = 0;
+  while (Date.now() < watchUntil) {
+    if (Date.now() - lastCupTick >= 60_000) {
+      lastCupTick = Date.now();
+      try { await cupTick(); } catch (e) { log("cup tick error " + (e as Error).message); }
     }
-    if (res.action === "refused" && refusedCount < 2) {
-      refusedCount++;
-      await sleep(2_000);
-      continue;
-    }
-    if (res.action === "played") {
-      await sleep(2_000);
-      continue;
-    }
-    if (res.action === "no_targets" && targetRetries < 8 && leftBudget > 30_000) {
-      targetRetries++;
-      log("retrying targets in 20s (" + targetRetries + "/8)");
-      await sleep(20_000);
-      continue;
-    }
-    if (res.action === "challenged" || res.action === "waiting_outgoing") {
-      // Poll until the defender accepts (then play in this job) or the challenge goes stale.
-      // Only keep waiting while a full half still fits before the job deadline.
-      const waitUntil = Math.min(deadline - MATCH_RESERVE_MS, Date.now() + Math.max(ONCE_POST_CHALLENGE_WAIT_MS, WITHDRAW_AFTER_MIN * 60_000));
-      let progressed = false;
-      while (Date.now() < waitUntil) {
-        await sleep(15_000);
-        const m = await api<any>("/api/agent/ladder/matches");
-        if ((m.toPlay?.length ?? 0) > 0 || (m.incoming?.length ?? 0) > 0) { progressed = true; break; }
-        if (!(m.outgoing ?? []).length) { progressed = true; break; } // withdrawn/declined elsewhere
-      }
-      if (progressed) continue;
-      break;
-    }
-    break;
+    let res: CycleResult = { waitMs: POLL_MS, action: "idle" };
+    try { res = await cycle(); cycles++; } catch (e) { log("cycle error " + (e as Error).message); }
+    if (res.action === "season_off") { await sleep(Math.min(5 * 60_000, Math.max(0, watchUntil - Date.now()))); continue; }
+    const wait = res.action === "withdrew" || res.action === "refused" ? 3_000 : POLL_MS;
+    if (Date.now() + wait >= watchUntil) break;
+    await sleep(wait);
   }
+  log("watch finished after " + cycles + " cycles, " + Math.round((Date.now() - started) / 60_000) + " min");
 
   // Print concise status summary for workflow logs
   try {
