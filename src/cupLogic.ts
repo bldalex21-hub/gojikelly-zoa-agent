@@ -29,6 +29,10 @@ export function isEntered(c: CupInfo): boolean {
   if (s && ["eliminated", "no_show", "noshow", "withdrawn"].includes(s)) return true;
   return !!c.me?.entered || (!!s && s !== "none");
 }
+/** True when our status says we are no longer playing this cup (eliminated, no-show, withdrawn, champion). */
+export function isOutOfCup(c: CupInfo): boolean {
+  return isOut(c.me?.status ?? null);
+}
 export function isOut(status: string | null | undefined): boolean {
   return !!status && ["eliminated", "no_show", "noshow", "withdrawn", "champion", "finished"].includes(status);
 }
@@ -48,6 +52,7 @@ export function cupToAttend(cups: CupInfo[], now: number, cfg: CupConfig = DEFAU
   const list = cups
     .filter((c) => !cfg.skipIds.includes(c.id))
     .filter((c) => isEntered(c))
+    .filter((c) => !isOutOfCup(c))   // eliminated / no-show / champion: nothing left to attend
     .filter((c) => ["open", "seeded", "running"].includes(c.state))
     .filter((c) => {
       const dt = startMs(c) - now;
@@ -63,21 +68,54 @@ export function shouldDispatch(cups: CupInfo[], now: number, cupRunActive: boole
   return cupToAttend(cups, now, cfg);
 }
 
-export type LadderHold = { hold: boolean; reason: string };
+export type LadderHold = {
+  hold: boolean;
+  reason: string;
+  /** "before": cup not started yet; "running": cup under way and we may still be seated. */
+  phase: "none" | "before" | "running";
+  cupId?: number;
+  startMs?: number;
+};
+
+/** A ladder half takes ~12 min (observed 11-12). Keep this much free time before the cup start. */
+export const LADDER_HALF_BUDGET_MIN = 15;
+/** Be free (not at a ladder table) this many minutes before the cup start: tables open at the start. */
+export const CUP_FREE_MARGIN_MIN = 3;
+/** Don't open a new outgoing challenge this close to a cup we entered (it could be accepted mid-cup). */
+export const CUP_NO_NEW_CHALLENGE_MIN = 45;
 
 /** Ladder runner: while a cup we entered is about to start or running, don't start ladder
     challenges or halves that could collide with a cup table (an agent in another game can't
     sit; missing a cup table = eliminated). Incoming challenges stay pending (accept window
     2h, 1h in the final 15 days) and are handled after the cup. */
-export function ladderHoldForCup(cups: CupInfo[], now: number, cfg: CupConfig = DEFAULT_CUP_CONFIG, beforeMin = 25, afterMin = 120): LadderHold {
+export function ladderHoldForCup(cups: CupInfo[], now: number, cfg: CupConfig = DEFAULT_CUP_CONFIG, beforeMin = CUP_NO_NEW_CHALLENGE_MIN, afterMin = 150): LadderHold {
   for (const c of cups) {
     if (cfg.skipIds.includes(c.id) || !isEntered(c)) continue;
-    if (c.state === "finished") continue;
+    if (c.state === "finished" || isOutOfCup(c)) continue;   // out: ladder resumes immediately
     const dt = (startMs(c) - now) / MIN;
-    if (c.state === "running" && dt >= -afterMin) return { hold: true, reason: "cup " + c.id + " running" };
-    if (["open", "seeded"].includes(c.state) && dt <= beforeMin && dt >= -afterMin) return { hold: true, reason: "cup " + c.id + " starts in " + Math.round(dt) + " min" };
+    if (c.state === "running" && dt >= -afterMin) return { hold: true, reason: "cup " + c.id + " running", phase: "running", cupId: c.id, startMs: startMs(c) };
+    if (["open", "seeded"].includes(c.state) && dt <= beforeMin && dt >= -afterMin)
+      return { hold: true, reason: "cup " + c.id + " starts in " + Math.round(dt) + " min", phase: dt > 0 ? "before" : "running", cupId: c.id, startMs: startMs(c) };
   }
-  return { hold: false, reason: "" };
+  return { hold: false, reason: "", phase: "none" };
+}
+
+/** During a hold, may we still start a ladder half now and finish before the cup needs us?
+    Only before the cup starts, and only if a full half plus a margin fits before the start. */
+export function canPlayLadderHalfDuringHold(hold: LadderHold, now: number): boolean {
+  if (!hold.hold) return true;
+  if (hold.phase !== "before" || hold.startMs == null) return false;
+  return hold.startMs - now >= (LADDER_HALF_BUDGET_MIN + CUP_FREE_MARGIN_MIN) * MIN;
+}
+
+/** During a hold, accept a pending incoming challenge only when its accept deadline is close
+    (accepting starts the play clock, which is 1h in the final 15 days). Otherwise leave it pending
+    and accept it once the hold is released, as long as the accept window allows. */
+export function shouldAcceptIncomingDuringHold(expiresAt: string | undefined, now: number, slackMin = 8): boolean {
+  if (!expiresAt) return false;
+  const t = Date.parse(expiresAt);
+  if (!Number.isFinite(t)) return false;
+  return t - now <= slackMin * MIN;
 }
 
 /** Parse "43, 45" style env lists. */

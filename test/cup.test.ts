@@ -53,10 +53,11 @@ test("dispatch timing covers the existing Sunday ticks before check-in opens", (
 
 test("ladder hold around our cup", () => {
   const c = cup({ id: 44, scheduledAt: "2027-01-03T20:00:00Z", me: { entered: true } });
-  assert.equal(ladderHoldForCup([c], T("2027-01-03T19:30:00Z")).hold, false);
+  assert.equal(ladderHoldForCup([c], T("2027-01-03T19:30:00Z")).hold, true); // hold now starts 45 min before, so no new challenge is opened shortly before a cup
   assert.equal(ladderHoldForCup([c], T("2027-01-03T19:37:00Z")).hold, true);
   assert.equal(ladderHoldForCup([{ ...c, state: "running" }], T("2027-01-03T20:40:00Z")).hold, true);
-  assert.equal(ladderHoldForCup([{ ...c, state: "running" }], T("2027-01-03T22:30:00Z")).hold, false);
+  assert.equal(ladderHoldForCup([{ ...c, state: "running" }], T("2027-01-03T22:30:00Z")).hold, true); // tail is 150 min unless we are already out
+  assert.equal(ladderHoldForCup([{ ...c, state: "running" }], T("2027-01-03T22:31:00Z")).hold, false);
   assert.equal(ladderHoldForCup([{ ...c, state: "finished" }], T("2027-01-03T20:40:00Z")).hold, false);
   assert.equal(ladderHoldForCup([{ ...c, me: { entered: false } }], T("2027-01-03T19:50:00Z")).hold, false);
 });
