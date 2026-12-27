@@ -17,19 +17,68 @@ export function canStartHalf(now: number, jobDeadline: number | null, hold: Ladd
   return { ok: true, why: "" };
 }
 
-/** Largest gap between two ladder checks. Jobs are triggered every 30 min and stay alive most of
-    that interval, so consecutive checks are ~20 s apart inside a job and a few minutes apart between
-    jobs. A whole missed trigger makes the gap ~60 min; cover that too. */
-export const MAX_CHECK_GAP_MIN = 65;
+/** Slack used inside the watch loop, where the next check is ~20 s (hold) to ~60 s away. */
+export const INSIDE_WATCH_SLACK_MIN = 3;
+/** Slack near the end of the watch: covers the gap until the next job starts (trigger every 30 min,
+    watch ~27 min, plus queueing and startup; more if a trigger is missed). */
+export const BETWEEN_JOBS_SLACK_MIN = 20;
+/** Kept for callers that want the conservative bound. */
+export const MAX_CHECK_GAP_MIN = BETWEEN_JOBS_SLACK_MIN;
+
+/** How far ahead of an accept deadline we accept during a cup hold.
+    - continuous mode or unknown watch end: the conservative between-jobs slack;
+    - inside the watch: small, so a 1h accept window (final 15 days) is not accepted right away,
+      which would start the 1h play clock while we may be at a cup table;
+    - when the watch ends before the deadline could be re-checked with the small slack: large enough
+      to cover the gap until the next job. */
+export function holdAcceptSlackMin(now: number, watchUntil: number | null, pollMs = 20_000): number {
+  if (watchUntil == null) return BETWEEN_JOBS_SLACK_MIN;
+  const untilEnd = watchUntil - now;
+  if (untilEnd <= INSIDE_WATCH_SLACK_MIN * MIN + pollMs) return BETWEEN_JOBS_SLACK_MIN;
+  return INSIDE_WATCH_SLACK_MIN;
+}
 
 /** During a cup hold, accept a pending incoming challenge only when its accept deadline is close.
     The slack must exceed the gap between checks, otherwise the deadline can pass between two checks
     (2 misses in 7 days drop a tier). An unknown deadline is treated as urgent: accept. */
-export function shouldAcceptIncomingDuringHold(expiresAt: string | null | undefined, now: number, slackMin = MAX_CHECK_GAP_MIN): boolean {
+export function shouldAcceptIncomingDuringHold(expiresAt: string | null | undefined, now: number, slackMin = BETWEEN_JOBS_SLACK_MIN): boolean {
   if (!expiresAt) return true;
   const t = Date.parse(expiresAt);
   if (!Number.isFinite(t)) return true;
   return t - now <= slackMin * MIN;
+}
+
+/** Timeout for one ladder table: never longer than maxMs, and never past the job deadline
+    (minus a small margin for the summary and state save), so a stuck table cannot outlive the job. */
+export function tableTimeoutMs(now: number, jobDeadline: number | null, maxMs = 20 * MIN, marginMs = 60_000): number {
+  if (jobDeadline == null) return maxMs;
+  return Math.max(60_000, Math.min(maxMs, jobDeadline - now - marginMs));
+}
+
+/** Backoff after a refused challenge: skip that target for 2, 4, 8, then 15 min. */
+export function refusalBackoffMs(count: number): number {
+  return Math.min(15, 2 * 2 ** Math.max(0, count - 1)) * MIN;
+}
+
+export type PlayDeadline = { id: number; playDeadline?: string | null };
+
+/** Deferred halves (accepted, our half not played) and their play deadlines, from /ladder/status toPlay. */
+export function deferredPlayDeadlines(toPlay: unknown): PlayDeadline[] {
+  if (!Array.isArray(toPlay)) return [];
+  return toPlay.map((x: any) => (typeof x === "number" ? { id: x } : { id: Number(x?.id), playDeadline: x?.playDeadline ?? null }));
+}
+
+/** Describe deferred halves whose play deadline is within soonMin (or already past). */
+export function soonPlayDeadlines(list: PlayDeadline[], now: number, soonMin = 90): string[] {
+  const out: string[] = [];
+  for (const h of list) {
+    if (!h.playDeadline) continue;
+    const t = Date.parse(h.playDeadline);
+    if (!Number.isFinite(t)) continue;
+    const left = (t - now) / MIN;
+    if (left <= soonMin) out.push("half " + h.id + " play deadline " + h.playDeadline + (left < 0 ? " ALREADY PASSED" : " in " + Math.round(left) + " min"));
+  }
+  return out;
 }
 
 /** Find the accept deadline of an incoming challenge: prefer /ladder/status (incoming[].expiresAt),

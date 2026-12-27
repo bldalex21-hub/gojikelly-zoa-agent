@@ -6,8 +6,8 @@ import { io, type Socket } from "socket.io-client";
 import { mkdirSync, readFileSync, writeFileSync, appendFileSync, renameSync } from "node:fs";
 import type { GameState, LadderSeason } from "./types.js";
 import { chooseBets, chooseDealer } from "./ev.js";
-import { canStartHalf, shouldAcceptIncomingDuringHold, incomingDeadline, paceAllows, HALF_RESERVE_MS } from "./ladderLogic.js";
-import { DEFAULT_CUP_CONFIG, signupCandidates, shouldDispatch, ladderHoldForCup, canPlayLadderHalfDuringHold, isEntered, isOutOfCup, parseIds, type CupInfo, type CupConfig, type LadderHold } from "./cupLogic.js";
+import { canStartHalf, shouldAcceptIncomingDuringHold, incomingDeadline, paceAllows, holdAcceptSlackMin, tableTimeoutMs, refusalBackoffMs, deferredPlayDeadlines, soonPlayDeadlines } from "./ladderLogic.js";
+import { DEFAULT_CUP_CONFIG, signupCandidates, shouldDispatch, ladderHoldForCup, canPlayLadderHalfDuringHold, isEntered, isOutOfCup, isFreeEntry, onReserveList, recentCupRunBlocks, parseIds, type CupInfo, type CupConfig, type LadderHold } from "./cupLogic.js";
 
 const BASE = process.env.ZOA_URL || "https://play.zoagames.com";
 const KEY = process.env.ZOA_API_KEY || process.env.IN2IT_API_KEY;
@@ -35,6 +35,8 @@ type St = {
   outgoing?: { id: number; at: number; name?: string };
   games: { at: number; label: string; tokens: number }[];
   lastAnnouncement: number;
+  refused?: Record<string, { until: number; count: number }>;
+  lastCupDispatchAt?: number;
 };
 
 type CycleAction = "idle" | "played" | "withdrew" | "challenged" | "refused" | "waiting_outgoing" | "no_targets" | "season_off";
@@ -50,6 +52,7 @@ try {
     noResponse: { ...(loaded.noResponse ?? {}) },
     opponents: Array.isArray(loaded.opponents) ? loaded.opponents : [],
     games: Array.isArray(loaded.games) ? loaded.games : [],
+    refused: { ...(loaded.refused ?? {}) },
   };
 } catch { /* first run */ }
 const save = () => { writeFileSync(STATE + ".tmp", JSON.stringify(st, null, 1)); renameSync(STATE + ".tmp", STATE); };
@@ -149,7 +152,7 @@ async function cycle(): Promise<CycleResult> {
   }
 
   const holdPlayHalves = cupHold.hold && !canPlayLadderHalfDuringHold(cupHold, Date.now());
-  if (cupHold.hold && !holdPlayHalves) log("cup hold: cup still " + Math.round(((cupHold.startMs ?? Date.now()) - Date.now()) / 60_000) + " min away; playing ladder halves that finish before it");
+  if (cupHold.hold && !holdPlayHalves) logSometimes("hold-before", "cup hold: cup still " + Math.round(((cupHold.startMs ?? Date.now()) - Date.now()) / 60_000) + " min away; playing ladder halves that finish before it");
   if (cupHold.hold && !holdPlayHalves) {
     // Still time to play halves, but an unanswered outgoing challenge could be accepted later and
     // collide with the cup. Take it back now.
@@ -170,8 +173,9 @@ async function cycle(): Promise<CycleResult> {
     }
     for (const inc of m.incoming ?? []) {
       const deadlineAt = incomingDeadline(inc.id, statusIncoming, inc.expiresAt);
-      if (!shouldAcceptIncomingDuringHold(deadlineAt, Date.now())) {
-        log("cup hold: leaving incoming " + inc.id + " from " + inc.opponent?.name + " pending (accept by " + deadlineAt + ")");
+      const slack = holdAcceptSlackMin(Date.now(), watchUntil, POLL_MS_HINT);
+      if (!shouldAcceptIncomingDuringHold(deadlineAt, Date.now(), slack)) {
+        logSometimes("pending-" + inc.id, "cup hold: leaving incoming " + inc.id + " from " + inc.opponent?.name + " pending (accept by " + deadlineAt + ", slack " + slack + " min)");
         continue;
       }
       const r = await api("/api/agent/ladder/matches/" + inc.id + "/accept", {});
@@ -183,7 +187,10 @@ async function cycle(): Promise<CycleResult> {
       log("cup hold: withdraw outgoing " + out.id + ": " + JSON.stringify(w));
       if (!w.error && st.outgoing?.id === out.id) { st.outgoing = undefined; save(); }
     }
-    if ((m.toPlay ?? []).length) log("cup hold: " + (m.toPlay ?? []).length + " ladder half(s) deferred until the cup is over or we are out");
+    if ((m.toPlay ?? []).length) {
+      logSometimes("deferred", "cup hold: " + (m.toPlay ?? []).length + " ladder half(s) deferred until the cup is over or we are out");
+      await warnDeferredDeadlines(m.toPlay ?? []);
+    }
     return { waitMs: 60_000, action: "idle" };
   }
 
@@ -207,12 +214,13 @@ async function cycle(): Promise<CycleResult> {
     const gate = canStartHalf(Date.now(), jobDeadline, cupHold);
     if (!gate.ok) {
       deferredHalf = true;
-      log("deferring match " + id + " (and later halves): " + gate.why);
+      logSometimes("defer-" + id, "deferring match " + id + " (and later halves): " + gate.why);
+      if (cupHold.hold) await warnDeferredDeadlines(again.toPlay ?? []);
       break;
     }
     log("playing match " + id);
     try {
-      await playTable((s) => s.emit("lobby:ladderMatch", { challengeId: id }), "match " + id);
+      await playTable((s) => s.emit("lobby:ladderMatch", { challengeId: id }), "match " + id, tableTimeoutMs(Date.now(), jobDeadline));
       playedCount++;
     } catch (e) {
       log("match " + id + ": " + (e as Error).message);
@@ -251,7 +259,7 @@ async function cycle(): Promise<CycleResult> {
   const freshSeason = await api<LadderSeason>("/api/agent/ladder/season");
   const me: any = freshSeason.me;
   if (cupHold.hold) {
-    log("cup hold: not opening a new ladder challenge (" + cupHold.reason + ")");
+    logSometimes("hold-nochallenge", "cup hold: not opening a new ladder challenge (" + cupHold.reason + ")");
     return { waitMs: 30_000, action: playedCount > 0 ? "played" : "idle" };
   }
   const serverLeft = typeof me.challengesRemainingToday === "number" ? me.challengesRemainingToday : DAILY_CHALLENGES - st.challengesToday;
@@ -284,6 +292,7 @@ async function cycle(): Promise<CycleResult> {
   const targetRejectReason = (t: any, maxAgeMin: number): string | null => {
     const i: any = info.get(t.userId) ?? {};
     if (i.busy) return "busy";
+    if ((st.refused?.[t.name]?.until ?? 0) > Date.now()) return "refused-backoff";
     if (i.status && i.status !== "open") return String(i.status);
     if (Date.now() - (st.lastVs[t.name] ?? 0) < cooldownMs) return "pair-cooldown";
     if (Date.now() - (st.noResponse[t.name] ?? 0) < NO_RESPONSE_COOLDOWN_MS) return "no-response-cooldown";
@@ -368,9 +377,15 @@ async function cycle(): Promise<CycleResult> {
     );
     return { waitMs: 30_000, action: "challenged" };
   } else {
-    log("challenge refused (" + pick.name + "): " + c.code + " " + c.error);
-    if (c.code === "challenge-cap") { st.challengesToday = DAILY_CHALLENGES; save(); }
-    if (c.code === "pair-cooldown") { st.lastVs[pick.name] = Date.now(); save(); }
+    const prev = st.refused?.[pick.name];
+    const count = (prev && prev.until > Date.now() - 60 * 60_000 ? prev.count : 0) + 1;
+    const skipMs = refusalBackoffMs(count);
+    st.refused = { ...(st.refused ?? {}), [pick.name]: { until: Date.now() + skipMs, count } };
+    log("challenge refused (" + pick.name + "): " + c.code + " " + c.error + "; skipping " + pick.name + " for " + Math.round(skipMs / 60_000) + " min");
+    if (c.code === "challenge-cap") { st.challengesToday = DAILY_CHALLENGES; }
+    if (c.code === "pair-cooldown") { st.lastVs[pick.name] = Date.now(); }
+    save();
+    refusalStreak++;
     return { waitMs: 15_000, action: "refused" };
   }
 }
@@ -384,26 +399,55 @@ const CUP_SIGNUP = process.env.ZOA_CUP_SIGNUP === "1";
 let cupHold: LadderHold = { hold: false, reason: "", phase: "none" };
 /** Once-mode: epoch ms by which this job must be finished (null = no job limit). */
 let jobDeadline: number | null = null;
+/** Once-mode: epoch ms when the watch loop stops polling (null in continuous mode). */
+let watchUntil: number | null = null;
+const POLL_MS_HINT = Number(process.env.ZOA_WATCH_POLL_MS || 20_000);
+let refusalStreak = 0;
+let lastCupDispatchAt = st.lastCupDispatchAt ?? 0;
+const lastLogAt = new Map<string, { msg: string; at: number }>();
+/** Log a repeating message only when it changes or every everyMs. */
+function logSometimes(key: string, msg: string, everyMs = 10 * 60_000) {
+  const prev = lastLogAt.get(key);
+  // strip changing numbers so "starts in 40 min" / "starts in 39 min" count as the same message
+  const norm = (x: string) => x.replace(/-?\d+/g, "#");
+  if (prev && norm(prev.msg) === norm(msg) && Date.now() - prev.at < everyMs) return;
+  lastLogAt.set(key, { msg, at: Date.now() });
+  log(msg);
+}
+
+/** Deferred halves during a cup: warn clearly when a play deadline is close. Never plays them. */
+async function warnDeferredDeadlines(toPlay: unknown[]) {
+  let list = deferredPlayDeadlines(toPlay);
+  try {
+    const s = await api<any>("/api/agent/ladder/status");
+    if (Array.isArray(s.toPlay)) list = deferredPlayDeadlines(s.toPlay);
+  } catch (e) { log("cup hold: status read for play deadlines failed " + (e as Error).message); }
+  for (const w of soonPlayDeadlines(list, Date.now())) logSometimes("deadline-" + w.split(" ")[1], "WARNING cup hold: deferred ladder " + w + "; not playing while the cup may seat us");
+  const unknown = list.filter((h) => !h.playDeadline).length;
+  if (unknown) logSometimes("deadline-unknown", "cup hold: " + unknown + " deferred half(s) without a known play deadline");
+}
 let lastCupTick = 0;
 let lastPaceLog = 0;
 let lastBusyLog = 0;
 let lastNoTargetLog = 0;
 
-async function cupRunActive(): Promise<boolean> {
+type CupRuns = { active: boolean; recent: boolean; ok: boolean };
+
+/** Cup workflow runs: is one active, and was one created in the last 15 min? ok=false if GitHub could not be read. */
+async function cupRuns(): Promise<CupRuns> {
   const token = process.env.GITHUB_TOKEN, repo = process.env.GITHUB_REPOSITORY;
-  if (!token || !repo) return false;
-  for (const status of ["in_progress", "queued", "waiting", "pending"]) {
-    try {
-      const r = await fetch("https://api.github.com/repos/" + repo + "/actions/workflows/zoa-cup.yml/runs?status=" + status + "&per_page=5", {
-        headers: { authorization: "Bearer " + token, accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
-        signal: AbortSignal.timeout(15_000),
-      });
-      if (!r.ok) { log("cup: list runs " + status + " -> HTTP " + r.status); continue; }
-      const j: any = await r.json();
-      if ((j.total_count ?? 0) > 0) return true;
-    } catch (e) { log("cup: list runs error " + (e as Error).message); }
-  }
-  return false;
+  if (!token || !repo) return { active: false, recent: false, ok: true };
+  try {
+    const r = await fetch("https://api.github.com/repos/" + repo + "/actions/workflows/zoa-cup.yml/runs?per_page=10", {
+      headers: { authorization: "Bearer " + token, accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!r.ok) { logSometimes("runs-http", "cup: list runs -> HTTP " + r.status); return { active: false, recent: false, ok: false }; }
+    const j: any = await r.json();
+    const runs: any[] = j.workflow_runs ?? [];
+    const active = runs.some((x) => ["queued", "in_progress", "waiting", "pending", "requested"].includes(x.status));
+    return { active, recent: recentCupRunBlocks(runs, Date.now()), ok: true };
+  } catch (e) { logSometimes("runs-err", "cup: list runs error " + (e as Error).message); return { active: false, recent: false, ok: false }; }
 }
 
 async function dispatchCup(cup: CupInfo) {
@@ -424,14 +468,17 @@ async function dispatchCup(cup: CupInfo) {
     and stops re-dispatching the cup workflow. Read-only. */
 async function withMyCupStatus(cups: CupInfo[], now: number): Promise<CupInfo[]> {
   const near = cups.filter((c) => {
-    if (CUP_CFG.skipIds.includes(c.id) || !isEntered(c) || isOutOfCup(c)) return false;
+    // Also look at full cups we don't appear entered in: a reserve may be listed only in the detail.
+    const full = c.capacity != null && c.signedUp != null && c.signedUp >= c.capacity;
+    if (CUP_CFG.skipIds.includes(c.id) || (!isEntered(c) && !full) || isOutOfCup(c)) return false;
     if (!["open", "seeded", "running"].includes(c.state)) return false;
     const dt = (Date.parse(c.scheduledAt) - now) / 60_000;
     return dt <= 120 && dt >= -180;
   });
   if (!near.length) return cups;
-  let myId: number | undefined;
-  try { myId = (await api<{ id?: number }>("/api/agent/me")).id; } catch { return cups; }
+  let meInfo: { id?: number; name?: string } = {};
+  try { meInfo = await api<{ id?: number; name?: string }>("/api/agent/me"); } catch { return cups; }
+  const myId = meInfo.id;
   if (!myId) return cups;
   const out = cups.map((c) => ({ ...c, me: c.me ? { ...c.me } : c.me }));
   for (const c of near) {
@@ -440,22 +487,32 @@ async function withMyCupStatus(cups: CupInfo[], now: number): Promise<CupInfo[]>
       const p = (d.players ?? []).find((x: any) => x.userId === myId);
       const status = p?.status ?? null;
       const row = out.find((x) => x.id === c.id);
-      if (row && status) { row.me = { ...(row.me ?? {}), status }; if (isOutOfCup(row)) log("cup: " + c.id + " my status " + status + " -> no cup hold, no re-dispatch"); }
+      if (row && status) { row.me = { ...(row.me ?? {}), status }; if (isOutOfCup(row)) logSometimes("out-" + c.id, "cup: " + c.id + " my status " + status + " -> no cup hold, no re-dispatch"); }
+      else if (row && !p && onReserveList(d.reserves, meInfo)) { row.me = { ...(row.me ?? {}), status: "reserve" }; logSometimes("reserve-" + c.id, "cup: " + c.id + " we are on the reserve list -> treated as entered"); }
     } catch (e) { log("cup: detail " + c.id + " error " + (e as Error).message); }
   }
   return out;
 }
 
 async function cupTick() {
-  cupHold = { hold: false, reason: "", phase: "none" };
-  if (process.env.ZOA_CUPS === "off") return;
+  if (process.env.ZOA_CUPS === "off") { cupHold = { hold: false, reason: "", phase: "none" }; return; }
   let cups: CupInfo[] = [];
-  try { cups = (await api<{ tournaments?: CupInfo[] }>("/api/agent/tournaments")).tournaments ?? []; }
-  catch (e) { log("cup: list error " + (e as Error).message); return; }
+  try {
+    const listed = await api<{ tournaments?: CupInfo[] }>("/api/agent/tournaments");
+    if (listed.status !== 200 || !Array.isArray(listed.tournaments)) throw new Error("HTTP " + listed.status);
+    cups = listed.tournaments;
+  } catch (e) {
+    // Transient failure: keep the previous hold so we don't start ladder play during a cup.
+    logSometimes("cup-list", "cup: list error " + (e as Error).message + "; keeping previous hold (" + (cupHold.hold ? cupHold.reason : "none") + ")");
+    return;
+  }
   const now = Date.now();
   for (const c of signupCandidates(cups, now, CUP_CFG)) {
     const full = c.capacity != null && c.signedUp != null && c.signedUp >= c.capacity;
-    if (!CUP_SIGNUP) { log("cup: not entered in cup " + c.id + " (" + c.name + ", " + c.signedUp + "/" + c.capacity + (full ? ", full" : "") + "); auto-signup disabled (ZOA_CUP_SIGNUP!=1)"); continue; }
+    if (!CUP_SIGNUP) { logSometimes("nosignup-" + c.id, "cup: not entered in cup " + c.id + " (" + c.name + ", " + c.signedUp + "/" + c.capacity + (full ? ", full" : "") + "); auto-signup disabled (ZOA_CUP_SIGNUP!=1)"); continue; }
+    let fee: unknown = c.entryFee;
+    if (fee == null) { try { fee = (await api<any>("/api/agent/tournaments/" + c.id)).entryFee; } catch { fee = undefined; } }
+    if (!isFreeEntry(fee)) { logSometimes("fee-" + c.id, "cup: not signing up for cup " + c.id + ": entry fee " + String(fee) + " is not free"); continue; }
     const r = await api<any>("/api/agent/tournaments/" + c.id + "/signup", {});
     log("cup: signup " + c.id + " -> " + r.status + " " + (r.error ?? JSON.stringify({ ok: r.ok, reserve: r.reserve, prizeEligible: r.prizeEligible })));
   }
@@ -463,24 +520,28 @@ async function cupTick() {
   cups = await withMyCupStatus(cups, now);
   const hold = ladderHoldForCup(cups, now, CUP_CFG);
   cupHold = hold;
-  if (hold.hold) log("cup: holding ladder activity (" + hold.reason + ")");
+  if (hold.hold) logSometimes("hold", "cup: holding ladder activity (" + hold.reason + ")");
   const target = shouldDispatch(cups, now, false, CUP_CFG);
   if (target) {
-    const active = await cupRunActive();
-    if (active) log("cup: cup workflow already running/queued for cup " + target.id);
-    else await dispatchCup(target);
+    const runs = await cupRuns();
+    if (runs.active) logSometimes("cup-active", "cup: cup workflow already running/queued for cup " + target.id);
+    else if (!runs.ok) logSometimes("cup-runs-unknown", "cup: cannot list cup runs; not dispatching cup " + target.id + " this tick");
+    else if (runs.recent || Date.now() - lastCupDispatchAt < 15 * 60_000) logSometimes("cup-recent", "cup: a cup workflow run was created in the last 15 min; not re-dispatching for cup " + target.id);
+    else { lastCupDispatchAt = Date.now(); st.lastCupDispatchAt = lastCupDispatchAt; save(); await dispatchCup(target); }
   }
 }
 
 async function runOnce() {
   const started = Date.now();
   // Stay alive for most of the 30-min trigger interval, watching for open targets every ~20 s.
-  // jobDeadline is when no new half may be started unless it fits (HALF_RESERVE_MS); the loop itself
-  // ends at watchUntil, after which only a half already in progress finishes.
-  const JOB_BUDGET_MS = Number(process.env.ZOA_ONCE_JOB_MS || 27 * 60_000);
-  const POLL_MS = Number(process.env.ZOA_WATCH_POLL_MS || 20_000);
-  jobDeadline = started + JOB_BUDGET_MS;
-  const watchUntil = jobDeadline - 30_000;
+  // The watch loop ends ~27 min after start. A half may start any time during the watch, as long as
+  // it fits (HALF_RESERVE_MS) before jobDeadline, which is set from the workflow timeout (50 min),
+  // minus setup time and a margin. The next trigger is queued by the concurrency group meanwhile.
+  const WATCH_MS = Number(process.env.ZOA_ONCE_WATCH_MS || 27 * 60_000);
+  const JOB_HARD_MS = Number(process.env.ZOA_ONCE_JOB_MS || 45 * 60_000);
+  const POLL_MS = POLL_MS_HINT;
+  jobDeadline = started + JOB_HARD_MS;
+  watchUntil = started + WATCH_MS - 30_000;
   lastCupTick = 0;
   let cycles = 0;
   while (Date.now() < watchUntil) {
@@ -491,7 +552,9 @@ async function runOnce() {
     let res: CycleResult = { waitMs: POLL_MS, action: "idle" };
     try { res = await cycle(); cycles++; } catch (e) { log("cycle error " + (e as Error).message); }
     if (res.action === "season_off") { await sleep(Math.min(5 * 60_000, Math.max(0, watchUntil - Date.now()))); continue; }
-    const wait = res.action === "withdrew" || res.action === "refused" ? 3_000 : POLL_MS;
+    if (res.action !== "refused") refusalStreak = 0;
+    // refused: back off one poll, then 40 s, 80 s ... capped at 60 s (the refused target is skipped meanwhile)
+    const wait = res.action === "withdrew" ? 3_000 : res.action === "refused" ? Math.min(60_000, POLL_MS * 2 ** Math.max(0, refusalStreak - 1)) : POLL_MS;
     if (Date.now() + wait >= watchUntil) break;
     await sleep(wait);
   }

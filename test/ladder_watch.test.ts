@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { canStartHalf, shouldAcceptIncomingDuringHold, incomingDeadline, paceAllowance, paceAllows, HALF_RESERVE_MS, MAX_CHECK_GAP_MIN } from "../src/ladderLogic.js";
+import { canStartHalf, shouldAcceptIncomingDuringHold, incomingDeadline, paceAllowance, paceAllows, HALF_RESERVE_MS } from "../src/ladderLogic.js";
 import type { LadderHold } from "../src/cupLogic.js";
 
 const T = (iso: string) => Date.parse(iso);
@@ -23,9 +23,8 @@ test("cup hold is re-checked per half: before-phase allows halves only while one
 
 test("during a hold, accept incoming when the deadline is within a slack larger than the check gap", () => {
   const now = T("2027-01-03T19:50:00Z");
-  assert.ok(MAX_CHECK_GAP_MIN > 60);
   assert.equal(shouldAcceptIncomingDuringHold("2027-01-03T21:30:00Z", now), false); // 100 min left
-  assert.equal(shouldAcceptIncomingDuringHold("2027-01-03T20:40:00Z", now), true);  // 50 min left: old 8-min slack said no
+  assert.equal(shouldAcceptIncomingDuringHold("2027-01-03T20:40:00Z", now), false); // 50 min left: default slack is the between-jobs bound (20 min)
   assert.equal(shouldAcceptIncomingDuringHold(undefined, now), true);              // unknown deadline: don't risk a miss
   assert.equal(shouldAcceptIncomingDuringHold("garbage", now), true);
 });

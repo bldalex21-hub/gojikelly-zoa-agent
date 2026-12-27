@@ -12,7 +12,7 @@ import { io, type Socket } from "socket.io-client";
 import { appendFileSync, mkdirSync } from "node:fs";
 import type { GameState } from "./types.js";
 import { chooseBets, chooseDealer } from "./ev.js";
-import { DEFAULT_CUP_CONFIG, cupToAttend, signupCandidates, isOut, parseIds, startMs, type CupInfo, type CupConfig } from "./cupLogic.js";
+import { DEFAULT_CUP_CONFIG, cupToAttend, signupCandidates, isOut, isFreeEntry, onReserveList, parseIds, startMs, type CupInfo, type CupConfig } from "./cupLogic.js";
 
 const BASE = process.env.ZOA_URL || "https://play.zoagames.com";
 const KEY = process.env.ZOA_API_KEY || process.env.IN2IT_API_KEY;
@@ -48,7 +48,20 @@ async function api<T = any>(path: string, body?: unknown, method?: string): Prom
 
 async function listCups(): Promise<CupInfo[]> {
   const r = await api<{ tournaments?: CupInfo[] }>("/api/agent/tournaments");
-  return r.tournaments ?? [];
+  const cups = r.tournaments ?? [];
+  // A reserve may not show as entered in the list. Check the detail's reserve list (rows carry the name).
+  let meInfo: { id?: number; name?: string } | null = null;
+  for (const c of cups) {
+    if (CFG.skipIds.includes(c.id) || c.me?.entered || !["open", "seeded", "running"].includes(c.state)) continue;
+    const full = c.capacity != null && c.signedUp != null && c.signedUp >= c.capacity;
+    if (!full) continue;
+    try {
+      meInfo ??= await api<{ id?: number; name?: string }>("/api/agent/me");
+      const d = await api<any>("/api/agent/tournaments/" + c.id);
+      if (onReserveList(d.reserves, meInfo)) { c.me = { ...(c.me ?? {}), status: "reserve" }; log("cup " + c.id + ": we are on the reserve list -> treated as entered"); }
+    } catch (e) { log("reserve check " + c.id + " error " + (e as Error).message); }
+  }
+  return cups;
 }
 
 /** Sign up for every upcoming cup we are not in yet (skip list respected). */
@@ -56,6 +69,9 @@ export async function autoSignup(now = Date.now()): Promise<string[]> {
   const cups = await listCups();
   const out: string[] = [];
   for (const c of signupCandidates(cups, now, CFG)) {
+    let fee: unknown = c.entryFee;
+    if (fee == null) { try { fee = (await api<any>("/api/agent/tournaments/" + c.id)).entryFee; } catch { fee = undefined; } }
+    if (!isFreeEntry(fee)) { const s = "not signing up for cup " + c.id + ": entry fee " + String(fee) + " is not free"; log(s); out.push(s); continue; }
     const full = c.capacity != null && c.signedUp != null && c.signedUp >= c.capacity;
     if (!SIGNUP || DRY) { const s = "would sign up for cup " + c.id + " (" + c.name + ", " + c.signedUp + "/" + c.capacity + (full ? ", full -> reserve" : "") + ") [signup disabled]"; log(s); out.push(s); continue; }
     const r = await api<any>("/api/agent/tournaments/" + c.id + "/signup", {});

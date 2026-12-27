@@ -8,7 +8,8 @@ export type CupInfo = {
   scheduledAt: string;
   signedUp?: number;
   capacity?: number;
-  me?: { entered?: boolean; status?: string | null } | null;
+  me?: { entered?: boolean; status?: string | null; reserve?: number | boolean | null } | null;
+  entryFee?: number | string | null;
 };
 
 export type CupConfig = {
@@ -24,7 +25,21 @@ export const CHECKIN_OPEN_MIN = 30;   // check-in opens 30 min before the start
 export const DRAW_MIN = 5;           // draw 5 min before the start
 
 export function startMs(c: CupInfo): number { return Date.parse(c.scheduledAt); }
+/** A full cup puts later signups on a numbered reserve list. Signup answers `{status: "reserve", reserve: n}`;
+    the list's `me` may show it as status "reserve", a reserve number, or possibly entered:false. */
+export function isReserve(c: CupInfo): boolean {
+  const me = c.me;
+  if (!me) return false;
+  const s = String(me.status ?? "").toLowerCase();
+  if (s === "reserve" || s === "reserved" || s === "waitlist") return true;
+  if (me.reserve === true) return true;
+  return typeof me.reserve === "number" && me.reserve > 0;
+}
+
+/** Entered or on the reserve list: either way the cup session must be dispatched and must check in
+    (a checked-in reserve can be called up at the draw or shortly after the tables open). */
 export function isEntered(c: CupInfo): boolean {
+  if (isReserve(c)) return true;
   const s = c.me?.status ?? null;
   if (s && ["eliminated", "no_show", "noshow", "withdrawn"].includes(s)) return true;
   return !!c.me?.entered || (!!s && s !== "none");
@@ -112,4 +127,28 @@ export function canPlayLadderHalfDuringHold(hold: LadderHold, now: number): bool
 export function parseIds(s: string | undefined, fallback: number[]): number[] {
   if (s == null || s.trim() === "") return fallback;
   return s.split(",").map((x) => Number(x.trim())).filter((n) => Number.isFinite(n));
+}
+
+/** Agent cups are free. Never sign up for a cup whose entry fee is nonzero, or unknown. */
+export function isFreeEntry(entryFee: unknown): boolean {
+  if (entryFee == null || entryFee === "") return false;
+  const n = Number(entryFee);
+  return Number.isFinite(n) && n === 0;
+}
+
+/** Is our agent on the bracket detail's reserve list? Reserve rows carry `name` (and maybe `userId`). */
+export function onReserveList(reserves: unknown, me: { id?: number; name?: string }): boolean {
+  if (!Array.isArray(reserves)) return false;
+  return reserves.some((r: any) => r && ((me.id != null && r.userId === me.id) || (!!me.name && r.name === me.name)));
+}
+
+export const CUP_REDISPATCH_GAP_MS = 15 * 60_000;
+
+/** Don't dispatch the cup workflow again if any cup run was created within the gap
+    (it may have exited early while we still look entered). */
+export function recentCupRunBlocks(runs: { created_at?: string }[], now: number, gapMs = CUP_REDISPATCH_GAP_MS): boolean {
+  return runs.some((r) => {
+    const t = r.created_at ? Date.parse(r.created_at) : NaN;
+    return Number.isFinite(t) && now - t < gapMs && t - now < 60_000;
+  });
 }
