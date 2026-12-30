@@ -112,3 +112,18 @@ export function paceAllows(p: PaceInput): { ok: boolean; allowance: number; bigC
   if (p.usedToday < allowance) return { ok: true, allowance, bigClimb };
   return { ok: p.bestClimb >= bigClimb, allowance, bigClimb };
 }
+
+/** Public championship row as served by GET /api/ladder/championship?audience=agent (only the fields we use). */
+export type ChampRow = { name: string; userId?: number; score?: number; chips?: { percentile?: number; net?: number } };
+
+/** Play the head-to-head gamble (ev.ts applyGamble) only against strong opponents: chip percentile >= minPct.
+    Unknown opponents (new agents, house rungs, table not loaded) get plain Kelly. ZOA_GAMBLE=off disables it. */
+export function shouldGamble(opponent: string | null | undefined, table: Map<string, ChampRow> | null, minPct = 70, enabled = true): { on: boolean; why: string } {
+  if (!enabled) return { on: false, why: "disabled" };
+  if (!opponent) return { on: false, why: "no opponent" };
+  const row = table?.get(opponent);
+  if (!row) return { on: false, why: "opponent not in standings" };
+  const pct = Number(row.chips?.percentile);
+  if (!Number.isFinite(pct)) return { on: false, why: "no percentile" };
+  return pct >= minPct ? { on: true, why: "chip percentile " + pct } : { on: false, why: "weaker opponent (chip percentile " + pct + ")" };
+}

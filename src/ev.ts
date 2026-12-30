@@ -95,7 +95,12 @@ export interface Params { kelly: number }
 export const DEFAULT_PARAMS: Params = { kelly: 1 };
 
 /** betting phase: our bets for the round */
-export function chooseBets(g: GameState, P: Params = DEFAULT_PARAMS): { zone: string; amount: number }[] {
+export function chooseBets(g: GameState, P: Params = DEFAULT_PARAMS, gm?: Gamble): { zone: string; amount: number }[] {
+  const kb = kellyBets(g, P);
+  return gm ? applyGamble(g, kb, gm) : kb;
+}
+
+function kellyBets(g: GameState, P: Params): { zone: string; amount: number }[] {
   const tokens = g.players[g.you!].tokens;
   if (tokens < MIN_BET) return [];
   const os = outcomes(g.history);
@@ -124,6 +129,49 @@ export function chooseBets(g: GameState, P: Params = DEFAULT_PARAMS): { zone: st
     return amount >= MIN_BET ? [{ zone: best.zone, amount }] : [];
   }
   return bets.sort((a, b) => b.amount - a.amount);
+}
+
+/** Sealed-deal head-to-head: both agents play the same 19 cards and only "my final stack > theirs" counts,
+    not the size of the stack. Many top agents play the same exact-count Kelly we do and beat it by dropping
+    one or two cards from their late all-in cover (if the dropped card misses, they finish ~10-25% above a
+    plain Kelly bettor; replays Dec 30: SkylightEdge, DeepCount, Natsuki, Blackstag, BritisEmpire).
+    The answer is a fair gamble once per match (Bell & Cover 1980): in the first all-in round with
+    minLeft..maxLeft cards left, leave a random set of cards (total probability ~share) uncovered and spread the
+    whole stack over the rest in proportion to their odds. The expected stack is unchanged; with probability
+    1-share we finish 1/(1-share) times above a plain Kelly line, otherwise we lose that match. */
+export interface Gamble { rand: () => number; share: number; minLeft: number; maxLeft: number; rounds?: number; used?: number; notes?: string[] }
+/** Backtest on our 285 real ladder replays (sim/backtest.ts, sim/sweep.ts, Dec 30): dropping exactly one card
+    (share 0) in the first all-in round with 4..7 cards left lifted the win rate against opponents in the top 30%
+    of chip standings from 0.33 to 0.67 (and from 0.64 to 0.68 for the 70-90th percentile); against weaker
+    agents plain Kelly is better (0.76 vs 0.70), so the runner only gambles against strong opponents. */
+export const DEFAULT_GAMBLE = { share: 0, minLeft: 4, maxLeft: 7, rounds: 1 };
+export function applyGamble(g: GameState, bets: { zone: string; amount: number }[], gm: Gamble): { zone: string; amount: number }[] {
+  if ((gm.used ?? 0) >= (gm.rounds ?? 1) || g.dealerSeat === g.you) return bets;
+  if (g.deckLeft < gm.minLeft || g.deckLeft > gm.maxLeft) return bets;
+  const tokens = g.players[g.you!].tokens;
+  const os = outcomes(g.history);
+  if (os.length < 3 || tokens < 3 * MIN_BET) return bets;
+  const total = bets.reduce((a, b) => a + b.amount, 0);
+  if (total < 0.95 * tokens) return bets;                                   // Kelly is not all-in yet
+  if (!bets.every((b) => b.zone === "wild" || b.zone.startsWith("x:"))) return bets; // only a pure card cover
+  const dz = g.dealerBet?.zone ?? null;
+  if (!os.every((o) => bets.some((b) => betMult(b.zone, o, dz) > 0))) return bets;   // every card must be covered
+  const order = [...os];
+  for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(gm.rand() * (i + 1)); [order[i], order[j]] = [order[j], order[i]]; }
+  const drop = new Set<string>(); let q = 0;
+  // drop cards until their total probability is nearest to share (always at least one), keep at least two covered
+  for (const o of order) if ((drop.size === 0 || q + o.p / 2 <= gm.share + 1e-9) && drop.size < os.length - 2) { drop.add(o.key); q += o.p; }
+  if (!drop.size) return bets;
+  const keep = os.filter((o) => !drop.has(o.key));
+  const zoneOf = (o: Outcome) => (o.wild ? "wild" : "x:" + o.color + ":" + o.shape);
+  const out = keep.map((o) => ({ zone: zoneOf(o), amount: Math.floor((tokens * o.p) / (1 - q)) }));
+  const used = out.reduce((a, b) => a + b.amount, 0);
+  out.sort((a, b) => b.amount - a.amount);
+  if (out.length) out[0].amount += tokens - used;
+  if (out.some((b) => b.amount < MIN_BET)) return bets;
+  gm.used = (gm.used ?? 0) + 1;
+  (gm.notes ??= []).push("gamble at " + g.deckLeft + " left: dropped " + [...drop].join(",") + " (p=" + q.toFixed(3) + ")");
+  return out;
 }
 
 /** dealer phase: the single mandatory prediction maximising expected log stack */

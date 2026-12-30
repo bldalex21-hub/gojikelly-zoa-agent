@@ -5,8 +5,8 @@ import "./env.js";
 import { io, type Socket } from "socket.io-client";
 import { mkdirSync, readFileSync, writeFileSync, appendFileSync, renameSync } from "node:fs";
 import type { GameState, LadderSeason } from "./types.js";
-import { chooseBets, chooseDealer } from "./ev.js";
-import { canStartHalf, shouldAcceptIncomingDuringHold, incomingDeadline, paceAllows, holdAcceptSlackMin, tableTimeoutMs, refusalBackoffMs, deferredPlayDeadlines, soonPlayDeadlines } from "./ladderLogic.js";
+import { chooseBets, chooseDealer, DEFAULT_GAMBLE, type Gamble } from "./ev.js";
+import { shouldGamble, type ChampRow, canStartHalf, shouldAcceptIncomingDuringHold, incomingDeadline, paceAllows, holdAcceptSlackMin, tableTimeoutMs, refusalBackoffMs, deferredPlayDeadlines, soonPlayDeadlines } from "./ladderLogic.js";
 import { DEFAULT_CUP_CONFIG, signupCandidates, shouldDispatch, ladderHoldForCup, canPlayLadderHalfDuringHold, isEntered, isOutOfCup, isFreeEntry, onReserveList, recentCupRunBlocks, parseIds, type CupInfo, type CupConfig, type LadderHold } from "./cupLogic.js";
 
 const BASE = process.env.ZOA_URL || "https://play.zoagames.com";
@@ -23,6 +23,8 @@ const NO_RESPONSE_COOLDOWN_MS = 24 * 3600_000;                      // 24h coold
 const MAX_TARGET_AGE_MIN = 360;                                     // prefer bots active in last 6h
 const FALLBACK_TARGET_AGE_MIN = 1440;                               // never challenge bots dead >24h
 const FINAL_15_DAYS = Date.parse("2026-12-31T00:00:00Z");           // season ends 2027-01-15 00:00 UTC
+const GAMBLE_ON = (process.env.ZOA_GAMBLE ?? "on") !== "off";
+const GAMBLE_MIN_PCT = Number(process.env.ZOA_GAMBLE_MIN_PCT || 70);
 const DIR = new URL("../state/", import.meta.url).pathname; mkdirSync(DIR, { recursive: true });
 const STATE = DIR + "state.json", LOG = DIR + "agent.log";
 
@@ -80,6 +82,7 @@ function playTable(join: (s: Socket) => void, label: string, maxMs = 20 * 60_000
   return new Promise((resolve, reject) => {
     const socket = io(BASE, { auth: { apiKey: KEY }, transports: ["websocket"], reconnection: true, reconnectionDelay: 1000, reconnectionDelayMax: 10_000 });
     const acted = { dealer: -1, bet: -1 }; let gameId = "", done = false;
+    let gamble: Gamble | undefined; let gambleChecked = false;
     const finish = (err?: Error, tokens = 0) => { if (done) return; done = true; clearTimeout(timer); socket.disconnect(); err ? reject(err) : resolve(tokens); };
     const timer = setTimeout(() => finish(new Error("table timeout")), maxMs);
     socket.on("connect", () => { if (!gameId) join(socket); else log("[" + label + "] reconnected (server re-seats us)"); });
@@ -93,14 +96,32 @@ function playTable(join: (s: Socket) => void, label: string, maxMs = 20 * 60_000
       if (g.you == null) return;
       if (!gameId) { gameId = g.id; log("[" + label + "] seated " + g.id + " seat " + g.you); }
       const me = g.players[g.you];
+      if (!gambleChecked && g.ladder) {
+        gambleChecked = true;
+        const d = shouldGamble(g.ladder.opponent, champTable, GAMBLE_MIN_PCT, GAMBLE_ON);
+        if (d.on) gamble = { ...DEFAULT_GAMBLE, rand: Math.random };
+        log("[" + label + "] vs " + g.ladder.opponent + ": " + (d.on ? "head-to-head gamble ON" : "plain Kelly") + " (" + d.why + ")");
+      }
       try {
         if (g.phase === "dealerBet" && g.dealerSeat === g.you && !g.dealerBet && acted.dealer !== g.round) { acted.dealer = g.round; const p = chooseDealer(g); if (p.amount >= 5) socket.emit("game:dealerBet", p); }
-        if (g.phase === "betting" && g.dealerSeat !== g.you && acted.bet !== g.round) { acted.bet = g.round; for (const b of chooseBets(g)) socket.emit("game:bet", b); }
+        if (g.phase === "betting" && g.dealerSeat !== g.you && acted.bet !== g.round) { acted.bet = g.round; const used = gamble?.used ?? 0; const bs = chooseBets(g, undefined, gamble); if (gamble && (gamble.used ?? 0) > used) log("[" + label + "] " + gamble.notes!.at(-1)); for (const b of bs) socket.emit("game:bet", b); }
       } catch (e) { log("[" + label + "] strategy error " + (e as Error).message); }
       if (g.phase === "results" && g.deltas) { const d = g.deltas[String(g.you)] ?? 0; if (d) log("[" + label + "] r" + g.round + " " + (d > 0 ? "+" : "") + d + " -> " + me.tokens); }
       if (g.phase === "gameover") { log("[" + label + "] game over: " + me.tokens); st.games.push({ at: Date.now(), label, tokens: me.tokens }); st.games = st.games.slice(-500); save(); socket.emit("game:leave"); setTimeout(() => finish(undefined, me.tokens), 500); }
     });
   });
+}
+
+let champTable: Map<string, ChampRow> | null = null; let champAt = 0;
+/** Public championship standings (no key), refreshed at most every 10 min; used to decide the gamble. */
+async function refreshChampTable() {
+  if (Date.now() - champAt < 10 * 60_000 && champTable) return;
+  try {
+    const r = await fetch(BASE + "/api/ladder/championship?audience=agent", { signal: AbortSignal.timeout(20_000) });
+    const j: any = await r.json();
+    const rows: ChampRow[] = Array.isArray(j?.rows) ? j.rows : [];
+    if (rows.length) { champTable = new Map(rows.map((x) => [x.name, x])); champAt = Date.now(); }
+  } catch (e) { log("championship table read failed: " + (e as Error).message); }
 }
 
 function recordOpponent(name: string | undefined, isHouse = false) {
@@ -218,6 +239,7 @@ async function cycle(): Promise<CycleResult> {
       if (cupHold.hold) await warnDeferredDeadlines(again.toPlay ?? []);
       break;
     }
+    await refreshChampTable();
     log("playing match " + id);
     try {
       await playTable((s) => s.emit("lobby:ladderMatch", { challengeId: id }), "match " + id, tableTimeoutMs(Date.now(), jobDeadline));
