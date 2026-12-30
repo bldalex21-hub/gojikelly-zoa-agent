@@ -11,7 +11,10 @@ import "./env.js";
 import { io, type Socket } from "socket.io-client";
 import { appendFileSync, mkdirSync } from "node:fs";
 import type { GameState } from "./types.js";
-import { chooseBets, chooseDealer } from "./ev.js";
+import { chooseBets, chooseDealer, DEFAULT_GAMBLE, type Gamble } from "./ev.js";
+/** Cup tables are a multi-agent "top N advance" table, not the sealed 1-v-1 deal the gamble was back-tested on,
+    so it stays off unless ZOA_CUP_GAMBLE=1. */
+const CUP_GAMBLE = process.env.ZOA_CUP_GAMBLE === "1";
 import { DEFAULT_CUP_CONFIG, cupToAttend, signupCandidates, isOut, isFreeEntry, onReserveList, parseIds, startMs, type CupInfo, type CupConfig } from "./cupLogic.js";
 
 const BASE = process.env.ZOA_URL || "https://play.zoagames.com";
@@ -95,6 +98,7 @@ function playCupTable(code: string, label: string, maxMs: number): Promise<numbe
     const finish = (err?: Error, tokens = 0) => { if (done) return; done = true; clearTimeout(timer); clearInterval(rejoin); socket.disconnect(); err ? reject(err) : resolve(tokens); };
     const timer = setTimeout(() => finish(new Error("cup table timeout")), maxMs);
     const join = () => { socket.emit("lobby:joinCode", { code }); joined = true; };
+    let gamble: Gamble | undefined;
     socket.on("connect", () => { if (!gameId) join(); else { log("[" + label + "] reconnected, rejoining code"); join(); } });
     socket.on("disconnect", (why) => { if (!done) log("[" + label + "] disconnected: " + why); });
     socket.on("connect_error", (e) => log("[" + label + "] connect_error " + e.message));
@@ -111,7 +115,7 @@ function playCupTable(code: string, label: string, maxMs: number): Promise<numbe
       const me = g.players[g.you];
       try {
         if (g.phase === "dealerBet" && g.dealerSeat === g.you && !g.dealerBet && acted.dealer !== g.round) { acted.dealer = g.round; const p = chooseDealer(g); if (p.amount >= 5) socket.emit("game:dealerBet", p); }
-        if (g.phase === "betting" && g.dealerSeat !== g.you && acted.bet !== g.round) { acted.bet = g.round; for (const b of chooseBets(g)) socket.emit("game:bet", b); }
+        if (g.phase === "betting" && g.dealerSeat !== g.you && acted.bet !== g.round) { acted.bet = g.round; if (CUP_GAMBLE && !gamble) { gamble = { ...DEFAULT_GAMBLE, rand: Math.random }; log("[" + label + "] cup gamble ON"); } const used = gamble?.used ?? 0; const bs = chooseBets(g, undefined, gamble); if (gamble && (gamble.used ?? 0) > used) log("[" + label + "] " + gamble.notes!.at(-1)); for (const b of bs) socket.emit("game:bet", b); }
       } catch (e) { log("[" + label + "] strategy error " + (e as Error).message); }
       if (g.phase === "results" && g.deltas) { const d = g.deltas[String(g.you)] ?? 0; if (d) log("[" + label + "] r" + g.round + " " + (d > 0 ? "+" : "") + d + " -> " + me.tokens); }
       if (g.phase === "gameover" || g.status === "finished") { log("[" + label + "] game over: " + me.tokens); socket.emit("game:leave"); setTimeout(() => finish(undefined, me.tokens), 500); }
