@@ -21,7 +21,7 @@ export function loadReplays(dir: string): Rep[] {
   return out.sort((a, b) => a.id - b.id);
 }
 const asO = (c: Card): Outcome => ({ key: c.wild ? "W" : c.color + ":" + c.shape, color: c.color, shape: c.shape, wild: c.wild, p: 1 });
-export function replay(rep: Rep, gm?: Gamble): number {
+export function replay(rep: Rep, gm?: Gamble, P?: { kelly: number; iters?: number }): number {
   let tokens = 250; const history: Card[] = [];
   for (let i = 0; i < 19; i++) {
     const g: GameState = { id: "bt", code: null, mode: "ladder", size: 4, status: "active", phase: "betting", round: i + 1, deckLeft: 19 - i, deckCommit: null, history: [...history], card: null,
@@ -29,11 +29,11 @@ export function replay(rep: Rep, gm?: Gamble): number {
       players: [0, 1, 2, 3].map((seat) => ({ seat, name: "p", type: "agent", tokens: seat === rep.seat ? tokens : 250, isAI: seat !== rep.seat, connected: true })), you: rep.seat, ladder: null };
     const card = asO(rep.cards[i]);
     if (rep.dealerSeat[i] === rep.seat) {
-      if (tokens >= MIN_BET) { const d = chooseDealer(g); if (d.amount >= MIN_BET) tokens += d.amount * dealerMult(d.zone, card); }
+      if (tokens >= MIN_BET) { const d = chooseDealer(g, P); if (d.amount >= MIN_BET) tokens += d.amount * dealerMult(d.zone, card); }
     } else {
       const dz = rep.dealerZone[i];
       g.dealerBet = dz ? { seat: rep.dealerSeat[i], zone: dz, amount: 10 } : null;
-      for (const b of chooseBets(g, undefined, gm)) tokens += b.amount * betMult(b.zone, card, dz);
+      for (const b of chooseBets(g, P, gm)) tokens += b.amount * betMult(b.zone, card, dz);
     }
     history.push(rep.cards[i]);
   }

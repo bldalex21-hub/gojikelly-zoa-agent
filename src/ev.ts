@@ -91,7 +91,7 @@ export function evaluate(os: Outcome[], tokens: number, bets: { zone: string; am
   return { elog, ev };
 }
 
-export interface Params { kelly: number }
+export interface Params { kelly: number; iters?: number }
 export const DEFAULT_PARAMS: Params = { kelly: 1 };
 
 /** betting phase: our bets for the round */
@@ -107,7 +107,7 @@ function kellyBets(g: GameState, P: Params): { zone: string; amount: number }[] 
   if (!os.length) return [];
   const dz = g.dealerBet?.zone ?? null;
   const zones = bettingZones(g.history, dz);
-  const { fractions } = kellyPortfolio(os, zones, dz);
+  const { fractions } = kellyPortfolio(os, zones, dz, P.iters ?? 400);
   const certain = os.length === 1;
   const lam = certain ? 1 : P.kelly;
   let bets = Object.entries(fractions).map(([zone, f]) => ({ zone, amount: Math.floor(lam * f * tokens) })).filter((b) => b.amount >= MIN_BET);
@@ -139,11 +139,13 @@ function kellyBets(g: GameState, P: Params): { zone: string; amount: number }[] 
     minLeft..maxLeft cards left, leave a random set of cards (total probability ~share) uncovered and spread the
     whole stack over the rest in proportion to their odds. The expected stack is unchanged; with probability
     1-share we finish 1/(1-share) times above a plain Kelly line, otherwise we lose that match. */
-export interface Gamble { rand: () => number; share: number; minLeft: number; maxLeft: number; rounds?: number; used?: number; notes?: string[] }
+export interface Gamble { rand: () => number; share: number; minLeft: number; maxLeft: number; rounds?: number; used?: number; notes?: string[]; keep?: number }
 /** Backtest on our 285 real ladder replays (sim/backtest.ts, sim/sweep.ts, Dec 30): dropping exactly one card
     (share 0) in the first all-in round with 4..7 cards left lifted the win rate against opponents in the top 30%
     of chip standings from 0.33 to 0.67 (and from 0.64 to 0.68 for the 70-90th percentile); against weaker
     agents plain Kelly is better (0.76 vs 0.70), so the runner only gambles against strong opponents. */
+/*  Re-checked Jan 2 on 104 live matches vs strong opponents (sim/recent.ts): plain 0.42, this config 0.58;
+    windows 4-5/5-6/6-7/3-5, two drops, dropping ~30%, and keep 0.15-0.5 all 0.50-0.61 (within noise), so unchanged. */
 export const DEFAULT_GAMBLE = { share: 0, minLeft: 4, maxLeft: 7, rounds: 1 };
 export function applyGamble(g: GameState, bets: { zone: string; amount: number }[], gm: Gamble): { zone: string; amount: number }[] {
   if ((gm.used ?? 0) >= (gm.rounds ?? 1) || g.dealerSeat === g.you) return bets;
@@ -162,15 +164,17 @@ export function applyGamble(g: GameState, bets: { zone: string; amount: number }
   // drop cards until their total probability is nearest to share (always at least one), keep at least two covered
   for (const o of order) if ((drop.size === 0 || q + o.p / 2 <= gm.share + 1e-9) && drop.size < os.length - 2) { drop.add(o.key); q += o.p; }
   if (!drop.size) return bets;
-  const keep = os.filter((o) => !drop.has(o.key));
+  // keep: fraction of its fair share left on each dropped card (0 = uncovered; >0 softens the bust)
+  const k = Math.max(0, Math.min(1, gm.keep ?? 0));
+  const Z = 1 - q + k * q;
   const zoneOf = (o: Outcome) => (o.wild ? "wild" : "x:" + o.color + ":" + o.shape);
-  const out = keep.map((o) => ({ zone: zoneOf(o), amount: Math.floor((tokens * o.p) / (1 - q)) }));
+  const out = os.map((o) => ({ zone: zoneOf(o), amount: Math.floor((tokens * o.p * (drop.has(o.key) ? k : 1)) / Z) })).filter((b) => b.amount > 0);
   const used = out.reduce((a, b) => a + b.amount, 0);
   out.sort((a, b) => b.amount - a.amount);
   if (out.length) out[0].amount += tokens - used;
   if (out.some((b) => b.amount < MIN_BET)) return bets;
   gm.used = (gm.used ?? 0) + 1;
-  (gm.notes ??= []).push("gamble at " + g.deckLeft + " left: dropped " + [...drop].join(",") + " (p=" + q.toFixed(3) + ")");
+  (gm.notes ??= []).push("gamble at " + g.deckLeft + " left: " + (k > 0 ? "underweighted x" + k + " " : "dropped ") + [...drop].join(",") + " (p=" + q.toFixed(3) + ")");
   return out;
 }
 

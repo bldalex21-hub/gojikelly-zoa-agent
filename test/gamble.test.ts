@@ -60,3 +60,14 @@ test("real replay (lost to SkylightEdge on Dec 30 by 7%): engine reproduces our 
   let w = 0; for (let s = 0; s < 60; s++) w += beats(replay(rep, { ...DEFAULT_GAMBLE, rand: rng(s) }), rep) ? 1 : 0;
   assert.ok(w / 60 > 0.6, "gamble win rate " + w / 60);
 });
+
+test("gamble keep>0 underweights the dropped card instead of leaving it bare, still stakes the whole stack", () => {
+  const g = gs(hist13, 600);
+  const gm: Gamble = { ...DEFAULT_GAMBLE, keep: 0.5, rand: rng(7) };
+  const b = chooseBets(g, undefined, gm);
+  assert.equal(gm.used, 1);
+  assert.equal(b.length, 6);
+  assert.equal(b.reduce((a, x) => a + x.amount, 0), 600);
+  const amts = b.map((x) => x.amount).sort((a, c) => a - c);
+  assert.ok(amts[0] < 0.6 * amts[5]);
+});
