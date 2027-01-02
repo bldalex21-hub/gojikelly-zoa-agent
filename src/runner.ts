@@ -7,6 +7,7 @@ import { mkdirSync, readFileSync, writeFileSync, appendFileSync, renameSync } fr
 import type { GameState, LadderSeason } from "./types.js";
 import { chooseBets, chooseDealer, DEFAULT_GAMBLE, type Gamble } from "./ev.js";
 import { shouldGamble, type ChampRow, canStartHalf, shouldAcceptIncomingDuringHold, incomingDeadline, paceAllows, holdAcceptSlackMin, tableTimeoutMs, refusalBackoffMs, deferredPlayDeadlines, soonPlayDeadlines } from "./ladderLogic.js";
+import { ladderHoldForEvents, canPlayHalfDuringEventHold, dailySkipReason, dailyWindow, calloutWindow, DUR_MIN, MIN as EV_MIN, isFightName, type DailyTable, type Window as EventWindow } from "./eventsLogic.js";
 import { DEFAULT_CUP_CONFIG, signupCandidates, shouldDispatch, ladderHoldForCup, canPlayLadderHalfDuringHold, isEntered, isOutOfCup, isFreeEntry, onReserveList, recentCupRunBlocks, parseIds, type CupInfo, type CupConfig, type LadderHold } from "./cupLogic.js";
 
 const BASE = process.env.ZOA_URL || "https://play.zoagames.com";
@@ -172,9 +173,10 @@ async function cycle(): Promise<CycleResult> {
     }
   }
 
-  const holdPlayHalves = cupHold.hold && !canPlayLadderHalfDuringHold(cupHold, Date.now());
-  if (cupHold.hold && !holdPlayHalves) logSometimes("hold-before", "cup hold: cup still " + Math.round(((cupHold.startMs ?? Date.now()) - Date.now()) / 60_000) + " min away; playing ladder halves that finish before it");
-  if (cupHold.hold && !holdPlayHalves) {
+  const H = activeHold();
+  const holdPlayHalves = cupHold.hold ? !canPlayLadderHalfDuringHold(cupHold, Date.now()) : (eventHold.hold && !canPlayHalfDuringEventHold(eventHold, Date.now()));
+  if (H.hold && !holdPlayHalves) logSometimes("hold-before", "event hold: event still " + Math.round(((H.startMs ?? Date.now()) - Date.now()) / 60_000) + " min away; playing ladder halves that finish before it");
+  if (H.hold && !holdPlayHalves) {
     // Still time to play halves, but an unanswered outgoing challenge could be accepted later and
     // collide with the cup. Take it back now.
     for (const out of m.outgoing ?? []) {
@@ -231,12 +233,12 @@ async function cycle(): Promise<CycleResult> {
   let deferredHalf = false;
   for (const id of again.toPlay ?? []) {
     // Re-check before every half: an earlier half takes ~12 min, which can run into the job end or the cup.
-    if (Date.now() - lastCupTick > 60_000) { try { await cupTick(); lastCupTick = Date.now(); } catch (e) { log("cup tick error " + (e as Error).message); } }
-    const gate = canStartHalf(Date.now(), jobDeadline, cupHold);
+    if (Date.now() - lastCupTick > 60_000) { try { await cupTick(); lastCupTick = Date.now(); } catch (e) { log("cup tick error " + (e as Error).message); } try { await eventsTick(); } catch (e) { log("events tick error " + (e as Error).message); } }
+    const gate = canStartHalf(Date.now(), jobDeadline, activeHold());
     if (!gate.ok) {
       deferredHalf = true;
       logSometimes("defer-" + id, "deferring match " + id + " (and later halves): " + gate.why);
-      if (cupHold.hold) await warnDeferredDeadlines(again.toPlay ?? []);
+      if (activeHold().hold) await warnDeferredDeadlines(again.toPlay ?? []);
       break;
     }
     await refreshChampTable();
@@ -280,8 +282,8 @@ async function cycle(): Promise<CycleResult> {
   // made later checks think there was nothing to challenge.
   const freshSeason = await api<LadderSeason>("/api/agent/ladder/season");
   const me: any = freshSeason.me;
-  if (cupHold.hold) {
-    logSometimes("hold-nochallenge", "cup hold: not opening a new ladder challenge (" + cupHold.reason + ")");
+  if (activeHold().hold) {
+    logSometimes("hold-nochallenge", "event hold: not opening a new ladder challenge (" + activeHold().reason + ")");
     return { waitMs: 30_000, action: playedCount > 0 ? "played" : "idle" };
   }
   const serverLeft = typeof me.challengesRemainingToday === "number" ? me.challengesRemainingToday : DAILY_CHALLENGES - st.challengesToday;
@@ -449,6 +451,11 @@ async function warnDeferredDeadlines(toPlay: unknown[]) {
   if (unknown) logSometimes("deadline-unknown", "cup hold: " + unknown + " deferred half(s) without a known play deadline");
 }
 let lastCupTick = 0;
+let eventHold: LadderHold = { hold: false, reason: "", phase: "none" };
+let lastEventDispatchAt = 0;
+
+/** Ladder hold in force: the cup hold if any, else a side-event hold (daily tables, Fight Night, callouts). */
+function activeHold(): LadderHold { return cupHold.hold ? cupHold : eventHold; }
 let lastPaceLog = 0;
 let lastBusyLog = 0;
 let lastNoTargetLog = 0;
@@ -553,6 +560,98 @@ async function cupTick() {
   }
 }
 
+
+/** Side events (Tony's/Jimmy's Table, Fight Night, Callout Battles): keep daily entries in place,
+    answer incoming callouts, hold the ladder around events we attend, and dispatch the events
+    workflow so a process is connected when a table opens. Runs about once a minute. */
+let lastEventsTick = 0;
+async function eventsTick() {
+  if (process.env.ZOA_EVENTS === "off") { eventHold = { hold: false, reason: "", phase: "none" }; return; }
+  if (Date.now() - lastEventsTick < 60_000) return;
+  lastEventsTick = Date.now();
+  // entries + callout answers live in events.ts --tick (same code the events session uses)
+  const tick = await new Promise<string>((resolve) => {
+    import("node:child_process").then(({ spawn }) => {
+      const c = spawn(process.execPath, [new URL("../node_modules/tsx/dist/cli.mjs", import.meta.url).pathname, new URL("./events.ts", import.meta.url).pathname, "--tick"], { stdio: ["ignore", "pipe", "pipe"] });
+      let out = "";
+      c.stdout.on("data", (d) => { out += d; });
+      c.stderr.on("data", (d) => { out += d; });
+      const kill = setTimeout(() => c.kill(), 90_000);
+      c.on("close", () => { clearTimeout(kill); resolve(out); });
+      c.on("error", (e) => { clearTimeout(kill); resolve("spawn error " + e.message); });
+    });
+  });
+  for (const line of tick.split("\n")) if (/: (enter|cancel) |callout \d+:|error|rejected/i.test(line)) log("events tick: " + line.replace(/^\S+ /, ""));
+  const now = Date.now();
+  const windows: EventWindow[] = [];
+  try {
+    const d = await api<{ tables?: DailyTable[] }>("/api/agent/daily-entry");
+    const cups = (await api<{ tournaments?: any[] }>("/api/agent/tournaments")).tournaments ?? [];
+    const higher: EventWindow[] = [];
+    for (const c of cups) {
+      if (isFightName(c.name, c.slug) || !isEntered(c) || isOutOfCup(c) || c.state === "finished") continue;
+      const st = Date.parse(c.scheduledAt);
+      higher.push({ kind: "cup", label: "Cup " + c.id, startMs: st - 10 * EV_MIN, endMs: st + DUR_MIN.cup * EV_MIN });
+    }
+    for (const t of d.tables ?? []) if (t.entered && !dailySkipReason(t, higher)) windows.push(dailyWindow(t));
+  } catch (e) { logSometimes("events-daily", "events: daily-entry read failed " + (e as Error).message); }
+  try {
+    const fr: any = await (await fetch(BASE + "/api/public/fights", { signal: AbortSignal.timeout(20_000) })).json();
+    const n = fr?.next;
+    if (n?.startsAt) {
+      const names = (a: any) => (Array.isArray(a) ? a : []).map((x: any) => String(x?.name ?? ""));
+      if ([...names(n.seats), ...names(n.alternates ?? n.reserves)].includes("GojiKelly")) {
+        const st = Date.parse(n.startsAt);
+        windows.push({ kind: "fight", label: "Fight Night", startMs: st - 10 * EV_MIN, endMs: st + DUR_MIN.fight * EV_MIN });
+      }
+    }
+  } catch (e) { logSometimes("events-fight", "events: fights read failed " + (e as Error).message); }
+  try {
+    const m = await api<any>("/api/agent/ladder/matches");
+    const c = m.callout;
+    if (c && ["upcoming", "table-soon", "table-open"].includes(c.state)) { const w = calloutWindow(c); if (w) windows.push(w); }
+  } catch {}
+  eventHold = ladderHoldForEvents(windows, now);
+  if (eventHold.hold) logSometimes("event-hold", "events: holding ladder activity (" + eventHold.reason + ")");
+  // Dispatch the events session when an event we attend starts within 75 min (or started < 10 min ago).
+  const soon = windows.find((w) => { const dt = (w.startMs - now) / EV_MIN; return dt <= 75 && dt >= -10; });
+  if (soon) {
+    const runs = await eventsRuns();
+    if (runs.active) logSometimes("events-active", "events: events workflow already running/queued");
+    else if (!runs.ok) logSometimes("events-runs-unknown", "events: cannot list events runs; not dispatching");
+    else if (now - lastEventDispatchAt < 60 * 60_000) logSometimes("events-recent", "events: events workflow dispatched recently; not re-dispatching");
+    else { lastEventDispatchAt = now; await dispatchEvents(soon.label); }
+  }
+}
+
+async function eventsRuns(): Promise<CupRuns> {
+  const token = process.env.GITHUB_TOKEN, repo = process.env.GITHUB_REPOSITORY;
+  if (!token || !repo) return { active: false, recent: false, ok: false };
+  try {
+    const r = await fetch("https://api.github.com/repos/" + repo + "/actions/workflows/zoa-events.yml/runs?per_page=5", {
+      headers: { authorization: "Bearer " + token, accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!r.ok) { log("events: list runs HTTP " + r.status); return { active: false, recent: false, ok: false }; }
+    const j: any = await r.json();
+    const runs: any[] = j.workflow_runs ?? [];
+    return { active: runs.some((x) => ["queued", "in_progress", "waiting", "pending", "requested"].includes(x.status)), recent: false, ok: true };
+  } catch (e) { log("events: list runs error " + (e as Error).message); return { active: false, recent: false, ok: false }; }
+}
+
+async function dispatchEvents(label: string) {
+  const token = process.env.GITHUB_TOKEN, repo = process.env.GITHUB_REPOSITORY;
+  if (!token || !repo) { log("events: cannot dispatch events workflow (no GITHUB_TOKEN/GITHUB_REPOSITORY)"); return; }
+  const ref = process.env.GITHUB_REF_NAME || "main";
+  const r = await fetch("https://api.github.com/repos/" + repo + "/actions/workflows/zoa-events.yml/dispatches", {
+    method: "POST",
+    headers: { authorization: "Bearer " + token, accept: "application/vnd.github+json", "content-type": "application/json", "X-GitHub-Api-Version": "2022-11-28" },
+    body: JSON.stringify({ ref }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  log("events: dispatch zoa-events.yml for " + label + " -> HTTP " + r.status + (r.status === 204 ? " ok" : " " + (await r.text().catch(() => "")).slice(0, 200)));
+}
+
 async function runOnce() {
   const started = Date.now();
   // Stay alive for most of the 30-min trigger interval, watching for open targets every ~20 s.
@@ -570,6 +669,7 @@ async function runOnce() {
     if (Date.now() - lastCupTick >= 60_000) {
       lastCupTick = Date.now();
       try { await cupTick(); } catch (e) { log("cup tick error " + (e as Error).message); }
+    try { await eventsTick(); } catch (e) { log("events tick error " + (e as Error).message); }
     }
     let res: CycleResult = { waitMs: POLL_MS, action: "idle" };
     try { res = await cycle(); cycles++; } catch (e) { log("cycle error " + (e as Error).message); }
@@ -612,6 +712,7 @@ async function main() {
   for (;;) {
     let wait = 45_000;
     try { await cupTick(); } catch (e) { log("cup tick error " + (e as Error).message); }
+    try { await eventsTick(); } catch (e) { log("events tick error " + (e as Error).message); }
     try { wait = (await cycle()).waitMs; } catch (e) { log("cycle error " + (e as Error).message); }
     await sleep(wait);
   }

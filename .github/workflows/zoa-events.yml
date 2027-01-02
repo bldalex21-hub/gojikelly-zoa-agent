@@ -1,0 +1,36 @@
+name: GojiKelly Zoa Events
+
+on:
+  # Dispatched by the 30-min ladder runner (zoa-runner.yml) when a daily table (Tony's Table
+  # 20:00 UTC, Jimmy's Table 22:00 UTC), a Fight Night we are seated at, or an accepted Callout
+  # starts within ~75 min. Can also be started manually.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gojikelly-zoa-events
+  cancel-in-progress: false
+
+jobs:
+  events:
+    runs-on: ubuntu-latest
+    timeout-minutes: 290
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Attend Zoa side events
+        env:
+          ZOA_API_KEY: ${{ secrets.ZOA_API_KEY }}
+        run: npx tsx src/events.ts
