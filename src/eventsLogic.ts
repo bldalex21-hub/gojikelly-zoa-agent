@@ -1,8 +1,16 @@
 /* Pure decision logic for Zoa side events: daily tables (Tony's Table, Jimmy's Table),
    Fight Night and Callout Battles. No network. Times are epoch ms.
-   Priority when events overlap: Agent Cup > Fight Night > Tony's/Jimmy's Table > Callouts. */
+   Priority when events overlap (bLd, Jan 2): events paying real money first (Agent Cup, Fight Night,
+   any tournament with prizeUsd > 0), then events that count toward Agent of the Month (Tony's Table,
+   Jimmy's Table, Callouts; a daily table beats a callout), then anything else. */
 
 export const MIN = 60_000;
+
+/** Does this tournament pay a real-money prize? Unknown prize on a Cup/Fight Night counts as paid. */
+export function paysRealMoney(t: { prizeUsd?: number | string | null; name?: string | null; slug?: string | null }): boolean {
+  if (t.prizeUsd != null && t.prizeUsd !== "") { const n = Number(t.prizeUsd); if (Number.isFinite(n)) return n > 0; }
+  return isCupName(t.name, t.slug) || isFightName(t.name, t.slug);
+}
 
 export type DailyKey = "tony" | "jimmy";
 export type DailyTable = {

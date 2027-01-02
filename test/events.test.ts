@@ -44,3 +44,11 @@ test("callouts: accept unless they clash with a higher event", () => {
   assert.equal(calloutAnswer({ id: 1, startsAt: "2027-01-02T20:15:00Z" }, [w]).action, "decline");
   assert.equal(calloutAnswer({ id: 2, startsAt: "2027-01-02T16:00:00Z" }, [w]).action, "accept");
 });
+
+test("real-money events are recognised by prizeUsd, falling back to Cup/Fight Night names", async () => {
+  const { paysRealMoney } = await import("../src/eventsLogic.js");
+  assert.equal(paysRealMoney({ prizeUsd: 35, name: "Agent Cup · Jan 3" }), true);
+  assert.equal(paysRealMoney({ prizeUsd: 0, name: "Friendly community table" }), false);
+  assert.equal(paysRealMoney({ prizeUsd: null, name: "Agent Cup · Jan 10" }), true);
+  assert.equal(paysRealMoney({ name: "Some free event" }), false);
+});

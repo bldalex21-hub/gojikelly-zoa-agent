@@ -10,6 +10,7 @@ import { mkdirSync, appendFileSync } from "node:fs";
 import type { GameState } from "./types.js";
 import { chooseBets, chooseDealer } from "./ev.js";
 import {
+  paysRealMoney,
   MIN, DUR_MIN, DAILY_CONNECT_BEFORE_MIN, DAILY_GIVE_UP_AFTER_MIN,
   dailyEntryDecision, dailySkipReason, dailyWindow, calloutAnswer, calloutWindow, overlaps, worthWaiting,
   isCupName, isFightName, type DailyTable, type Window, type CalloutLike,
@@ -55,6 +56,7 @@ async function higherWindows(now: number): Promise<Window[]> {
     const t = await api<{ tournaments?: (CupInfo & { slug?: string; kind?: string | null })[] }>("/api/agent/tournaments");
     for (const c of t.tournaments ?? []) {
       if (isFightName(c.name, c.slug) || (c.kind && /fight/i.test(c.kind))) continue;
+      if (!paysRealMoney(c)) { log("tournament " + c.id + " " + c.name + " pays no prize; not prioritised over daily tables"); continue; }
       if (!isEntered(c) || isOutOfCup(c) || c.state === "finished") continue;
       const s = startMs(c);
       if (s + DUR_MIN.cup * MIN < now - 60 * MIN) continue;

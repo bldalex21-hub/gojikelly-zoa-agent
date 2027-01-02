@@ -7,7 +7,7 @@ import { mkdirSync, readFileSync, writeFileSync, appendFileSync, renameSync } fr
 import type { GameState, LadderSeason } from "./types.js";
 import { chooseBets, chooseDealer, DEFAULT_GAMBLE, type Gamble } from "./ev.js";
 import { shouldGamble, type ChampRow, canStartHalf, shouldAcceptIncomingDuringHold, incomingDeadline, paceAllows, holdAcceptSlackMin, tableTimeoutMs, refusalBackoffMs, deferredPlayDeadlines, soonPlayDeadlines } from "./ladderLogic.js";
-import { ladderHoldForEvents, canPlayHalfDuringEventHold, dailySkipReason, dailyWindow, calloutWindow, DUR_MIN, MIN as EV_MIN, isFightName, type DailyTable, type Window as EventWindow } from "./eventsLogic.js";
+import { paysRealMoney, ladderHoldForEvents, canPlayHalfDuringEventHold, dailySkipReason, dailyWindow, calloutWindow, DUR_MIN, MIN as EV_MIN, isFightName, type DailyTable, type Window as EventWindow } from "./eventsLogic.js";
 import { DEFAULT_CUP_CONFIG, signupCandidates, shouldDispatch, ladderHoldForCup, canPlayLadderHalfDuringHold, isEntered, isOutOfCup, isFreeEntry, onReserveList, recentCupRunBlocks, parseIds, type CupInfo, type CupConfig, type LadderHold } from "./cupLogic.js";
 
 const BASE = process.env.ZOA_URL || "https://play.zoagames.com";
@@ -589,7 +589,7 @@ async function eventsTick() {
     const cups = (await api<{ tournaments?: any[] }>("/api/agent/tournaments")).tournaments ?? [];
     const higher: EventWindow[] = [];
     for (const c of cups) {
-      if (isFightName(c.name, c.slug) || !isEntered(c) || isOutOfCup(c) || c.state === "finished") continue;
+      if (isFightName(c.name, c.slug) || !paysRealMoney(c) || !isEntered(c) || isOutOfCup(c) || c.state === "finished") continue;
       const st = Date.parse(c.scheduledAt);
       higher.push({ kind: "cup", label: "Cup " + c.id, startMs: st - 10 * EV_MIN, endMs: st + DUR_MIN.cup * EV_MIN });
     }
