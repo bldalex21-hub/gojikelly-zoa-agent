@@ -581,7 +581,8 @@ async function eventsTick() {
       c.on("error", (e) => { clearTimeout(kill); resolve("spawn error " + e.message); });
     });
   });
-  for (const line of tick.split("\n")) if (/: (enter|cancel) |callout \d+:|error|rejected/i.test(line)) log("events tick: " + line.replace(/^\S+ /, ""));
+  for (const line of tick.split("\n")) if (/: (enter|cancel) |callout \d+:|daily entries:|error|rejected|spawn/i.test(line)) logSometimes("evtick-" + line.replace(/^\S+ /, "").slice(0, 40), "events tick: " + line.replace(/^\S+ /, ""));
+  if (!/daily entries:/.test(tick)) logSometimes("evtick-none", "events tick: no output from events.ts --tick: " + tick.slice(-300));
   const now = Date.now();
   const windows: EventWindow[] = [];
   try {
